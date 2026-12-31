@@ -8,7 +8,7 @@
 
 [English](README.md) · **Français**
 
-[![Version](https://img.shields.io/badge/version-2.2.0-E8541F)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.3.0-E8541F)](CHANGELOG.md)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078D4)
 ![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![Qt](https://img.shields.io/badge/UI-PySide6-41CD52?logo=qt&logoColor=white)
@@ -17,7 +17,7 @@
 
 [![Télécharger pour Windows](https://img.shields.io/badge/T%C3%A9l%C3%A9charger-Windows-2F81F7?style=for-the-badge)](../../releases/latest)
 
-<img src="docs/images/main.png" alt="Fenêtre principale de Macro Recorder" width="900">
+<img src="docs/images/fr/main.png" alt="Fenêtre principale de Macro Recorder" width="900">
 
 </div>
 
@@ -39,26 +39,50 @@ autant de fois que nécessaire. Aucun compte, aucune connexion, aucune télémé
 | ✏️ **Édition** | Modification ligne par ligne, édition groupée, répétitions, macros enchaînées, « Accélérer » |
 | 🗂️ **Organisation** | Dossiers, favoris, raccourci par macro, sauvegarde complète, corbeille |
 | 🎓 **Prise en main** | Tutoriel interactif et guide intégré |
+| 🌐 **Langues** | Français et anglais, changement immédiat |
 | 🛑 **Sécurité** | Arrêt d'urgence, touches et boutons relâchés à l'arrêt |
 
 ## Aperçu
 
 ### Tutoriel interactif
-<img src="docs/images/tutorial.png" alt="Tutoriel interactif" width="800">
+<img src="docs/images/fr/tutorial.png" alt="Tutoriel interactif" width="800">
 
 ### Guide intégré
-<img src="docs/images/guide.png" alt="Guide d'utilisation" width="800">
+<img src="docs/images/fr/guide.png" alt="Guide d'utilisation" width="800">
 
 ### Paramètres
-<img src="docs/images/settings.png" alt="Paramètres" width="800">
+<img src="docs/images/fr/settings.png" alt="Paramètres" width="800">
 
 ## Installation
 
-**Le plus simple :** télécharger `MacroRecorder.exe` depuis la [dernière version](../../releases/latest).
-L'exécutable n'est pas signé et installe des hooks clavier : SmartScreen ou l'antivirus peuvent l'avertir.
+### Télécharger l'exécutable (le plus simple)
 
-**Depuis le code source :** installer Python 3.12, puis double-cliquer sur `lancer.bat`.
-Pour compiler l'exécutable soi-même : `build.bat`.
+1. Ouvrir la [dernière version](../../releases/latest).
+2. Dans **Assets**, télécharger `MacroRecorder.exe` (et `MacroRecorder.exe.sha256` pour le vérifier).
+   Aucune installation : placer le fichier dans le dossier de son choix.
+3. Vérifier l'empreinte (facultatif mais conseillé), dans PowerShell, depuis le dossier du téléchargement :
+   ```powershell
+   (Get-FileHash .\MacroRecorder.exe -Algorithm SHA256).Hash.ToLower()
+   Get-Content .\MacroRecorder.exe.sha256
+   ```
+   Les deux empreintes doivent être identiques.
+
+### Premier lancement et SmartScreen
+
+L'exécutable n'est pas signé et installe des hooks clavier et souris : Windows ou l'antivirus peuvent
+l'avertir. Si « Windows a protégé votre ordinateur » s'affiche, cliquer sur **Informations complémentaires**,
+puis **Exécuter quand même**. Ne le faire que pour un fichier téléchargé depuis ce dépôt.
+Si le **Contrôle intelligent des applications** bloque le fichier sans proposer ce bouton, lancer l'outil
+depuis le code source.
+
+Au premier lancement, le tutoriel s'ouvre. La langue se change dans **Paramètres > Confort > Langue**.
+
+### Depuis le code source
+
+Installer [Python 3.12](https://www.python.org/downloads/) (avec le lanceur `py`), télécharger le dépôt
+(**Code > Download ZIP**), extraire l'archive puis double-cliquer sur `lancer.bat`. Si un dossier `.venv`
+créé avec une autre version de Python existe déjà, le supprimer d'abord.
+Pour compiler l'exécutable et son empreinte : `build.bat`.
 
 ## Raccourcis
 
@@ -69,6 +93,8 @@ Pour compiler l'exécutable soi-même : `build.bat`.
 | F8 | Pause / reprise |
 | F9 | Arrêt d'urgence |
 | F10 | Pendant l'enregistrement : attendre la couleur sous la souris |
+
+Une lettre seule ne peut pas servir de raccourci global.
 
 ## Limites et règles
 
@@ -84,6 +110,7 @@ Pour compiler l'exécutable soi-même : `build.bat`.
 
 Tout reste sur le PC, dans `%APPDATA%\MacroRecorder`. Ce qui est tapé pendant un enregistrement est écrit
 tel quel dans la macro : ne pas enregistrer de mot de passe.
+Les erreurs sont notées dans `macro-recorder.log`, dans le même dossier (ni touches ni contenu de macro).
 
 ## Développement
 
@@ -92,6 +119,7 @@ macro_recorder/
   core/   modèle, stockage, enregistreur, lecteur, moteur (sans Qt ni Windows)
   win/    hooks, Raw Input, SendInput
   ui/     interface PySide6, guide, tutoriel
+  i18n/   textes français et anglais (sans Qt)
 tests/    pytest, avec un faux backend
 ```
 

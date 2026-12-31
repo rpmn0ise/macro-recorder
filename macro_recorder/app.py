@@ -24,31 +24,35 @@ def main() -> int:
     from PySide6.QtCore import QLockFile, QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox
 
+    from . import i18n
+    from .core import log as journal
     from .core.engine import Engine
     from .core.player import Player
     from .core.settings import Settings
     from .core.storage import MacroStore
     from .ui.main_window import Bridge, MainWindow
-    from .ui.theme import STYLE, dark_palette, install_french
+    from .ui.theme import STYLE, dark_palette, install_qt_language
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setQuitOnLastWindowClosed(False)  # la fermeture est gérée par la fenêtre
     app.setPalette(dark_palette())
-    install_french(app)
     app.setStyleSheet(STYLE)
     data = data_directory()
     try:
         store = MacroStore(data / "macros")
     except OSError as exc:
-        QMessageBox.critical(None, "Macro Recorder", f"Dossier de données inaccessible :\n{exc}")
+        QMessageBox.critical(None, "Macro Recorder", i18n.tr("app.data_unavailable", error=exc))
         return 1
+    log_path = journal.setup(data)
+    settings = Settings.load(data / "settings.json")
+    i18n.set_language(settings.language)
+    install_qt_language(app, settings.language)
     lock = QLockFile(str(data / "instance.lock"))  # deux hooks = tout enregistré en double
     if not lock.tryLock(100):
-        QMessageBox.information(None, "Macro Recorder", "L'application est déjà ouverte.")
+        QMessageBox.information(None, "Macro Recorder", i18n.tr("app.already_open"))
         return 0
 
-    settings = Settings.load(data / "settings.json")
     if windows:
         from .win.backend import WinBackend
         backend = WinBackend(settings)
@@ -69,17 +73,22 @@ def main() -> int:
     capture = None
     if windows:
         from .win.input_thread import InputThread
-        capture = InputThread(engine.on_event)
+        capture = InputThread(engine.on_event, bridge.error.emit)
         try:
             capture.start()
         except OSError as exc:
-            QMessageBox.critical(None, "Macro Recorder", f"Capture clavier/souris impossible :\n{exc}")
+            journal.log.error("Capture impossible : %s", exc)
+            QMessageBox.critical(None, "Macro Recorder", i18n.tr("app.capture_failed", error=exc)
+                                 + "\n\n" + i18n.tr("app.log_hint", path=log_path))
             return 1
 
     def excepthook(kind, value, trace) -> None:
         shutdown()
-        sys.__excepthook__(kind, value, trace)
-        QMessageBox.critical(window, "Erreur", f"{kind.__name__} : {value}")
+        journal.log.critical("Erreur inattendue", exc_info=(kind, value, trace))
+        if sys.__stderr__:  # absent dans l'exécutable sans console
+            sys.__excepthook__(kind, value, trace)
+        QMessageBox.critical(window, i18n.tr("app.error"), f"{kind.__name__} : {value}\n\n"
+                             + i18n.tr("app.log_hint", path=log_path))
 
     sys.excepthook = excepthook
     window.show()

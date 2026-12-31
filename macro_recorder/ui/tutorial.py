@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QRegion
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from ..i18n import tr
 from ..core import model as m
 from ..core.engine import now_ms
 from ..core.events import InputEvent
@@ -24,22 +25,35 @@ from .theme import ACCENT
 
 @dataclass
 class Step:
-    title: str
-    text: str  # {record} {play} {stop} {color} : touches configurées
+    key: str  # textes dans i18n : {record} {play} {stop} {color} = touches configurées
     target: str = ""  # nom d'élément, voir Tutorial.widgets()
     until: Callable | None = None  # None : bouton « Suivant »
     interact: bool = True  # False : l'élément est montré mais pas cliquable
     enter: Callable | None = None
     also: str = ""  # second élément utilisable
 
+    @property
+    def title(self) -> str:
+        return tr(f"tuto.{self.key}.title")
+
+    @property
+    def text(self) -> str:
+        return tr(f"tuto.{self.key}.text")
+
 
 @dataclass
 class Chapter:
     key: str
-    title: str
-    summary: str
     steps: list
     prepare: Callable | None = None
+
+    @property
+    def title(self) -> str:
+        return tr(f"tuto.{self.key}.title")
+
+    @property
+    def summary(self) -> str:
+        return tr(f"tuto.{self.key}.summary")
 
 
 def _clicks(t) -> list:
@@ -86,93 +100,48 @@ def _loop_forever(t) -> None:
     t.mark = t.stops
 
 
-BASICS = Chapter("bases", "Prise en main", "Créer, enregistrer, rejouer, arrêter et ajuster une macro.", [
-    Step("Bienvenue dans Macro Recorder",
-         "Cette formation présente les fonctions essentielles. Elle dure environ trois minutes.<br><br>"
-         "Elle utilise une macro d'entraînement qui n'est pas enregistrée dans votre bibliothèque. "
-         "Vous pouvez la quitter à tout moment et la reprendre depuis le guide d'utilisation."),
-    Step("Créer une macro", "Cliquer sur <b>Nouvelle macro</b>.", "new", lambda t: t.macro is not None),
-    Step("Démarrer l'enregistrement", "Cliquer sur <b>Enregistrer</b>, ou appuyer sur <b>{record}</b>.",
-         "record", _recording),
-    Step("Effectuer les actions",
-         "Dans la zone d'entraînement, cliquer sur les boutons <b>1</b>, <b>2</b> puis <b>3</b>.<br>"
-         "Le délai entre chaque clic est mesuré.", "practice", lambda t: len(_clicks(t)) + t.pending() >= 3),
-    Step("Terminer l'enregistrement", "Cliquer sur <b>Terminer</b>, ou appuyer sur <b>{record}</b>.",
-         "record", _stopped),
-    Step("La liste des actions",
-         "Chaque ligne indique l'instant, le délai qui précède et l'action effectuée. "
-         "La macro est sauvegardée automatiquement.", "table", interact=False),
-    Step("Rejouer la macro", "Cliquer sur <b>Lecture</b>, ou appuyer sur <b>{play}</b>. "
-         "Observer le curseur dans la zone d'entraînement.", "play", _played, enter=_mark_plays,
-         also="practice"),
-    Step("Arrêt d'urgence",
-         "La macro peut se répéter sans fin. Cliquer sur <b>Lecture</b>, puis l'interrompre avec "
-         "<b>Arrêter</b> ou la touche <b>{stop}</b>.<br>Cette touche fonctionne depuis n'importe quel "
-         "programme.", "play", lambda t: t.stops > t.mark, enter=_loop_forever, also="stop"),
-    Step("Ajuster un délai",
-         "<b>Double-cliquer</b> sur une valeur de la colonne « Délai avant », saisir un autre nombre, "
-         "puis valider avec Entrée.", "table",
-         lambda t: [a.delay for a in t.macro.actions] != t.delays, enter=_mark_delays),
-    Step("Formation terminée",
-         "Les fonctions essentielles sont acquises.<br><br>Des chapitres complémentaires (attente de "
-         "couleur, répétitions, rangement, paramètres) sont disponibles dans le "
-         "<b>Guide d'utilisation</b>."),
+BASICS = Chapter("bases", [
+    Step("bases.welcome"),
+    Step("bases.create", "new", lambda t: t.macro is not None),
+    Step("bases.record", "record", _recording),
+    Step("bases.act", "practice", lambda t: len(_clicks(t)) + t.pending() >= 3),
+    Step("bases.finish", "record", _stopped),
+    Step("bases.list", "table", interact=False),
+    Step("bases.replay", "play", _played, enter=_mark_plays, also="practice"),
+    Step("bases.stop", "play", lambda t: t.stops > t.mark, enter=_loop_forever, also="stop"),
+    Step("bases.delay", "table", lambda t: [a.delay for a in t.macro.actions] != t.delays,
+         enter=_mark_delays),
+    Step("bases.end"),
 ])
 
-COLOR = Chapter("couleur", "Attendre une couleur", "Ne cliquer qu'une fois le menu réellement affiché.", [
-    Step("Pourquoi attendre une couleur",
-         "Un menu peut mettre plus ou moins de temps à s'ouvrir. Au lieu d'un délai fixe, la macro peut "
-         "attendre qu'une couleur précise apparaisse à l'écran."),
-    Step("Démarrer l'enregistrement", "Cliquer sur <b>Enregistrer</b>, ou appuyer sur <b>{record}</b>.",
-         "record", _recording, enter=_reset_zone),
-    Step("Ouvrir le menu", "Cliquer sur <b>Ouvrir le menu</b> et patienter jusqu'à l'apparition du bouton "
-         "<b>Valider</b>.", "practice", lambda t: not t.zone.buttons["ok"].isHidden()),
-    Step("Marquer la couleur",
-         "Placer la souris sur le bouton vert <b>Valider</b>, sans cliquer, puis appuyer sur "
-         "<b>{color}</b>.", "practice", lambda t: t.has_color()),
-    Step("Cliquer et terminer",
-         "Cliquer sur <b>Valider</b>, puis terminer avec <b>{record}</b> ou le bouton <b>Terminer</b>.",
-         "practice", _stopped, also="record"),
-    Step("Vérifier en lecture",
-         "Cliquer sur <b>Lecture</b>. La macro attend l'apparition du bouton vert avant de cliquer.",
-         "play", _played, enter=_mark_plays, also="practice"),
-    Step("Chapitre terminé",
-         "Sur un écran réel, choisir un point dont la couleur n'existe que lorsque le menu est ouvert."),
+COLOR = Chapter("couleur", [
+    Step("couleur.why"),
+    Step("couleur.record", "record", _recording, enter=_reset_zone),
+    Step("couleur.open", "practice", lambda t: not t.zone.buttons["ok"].isHidden()),
+    Step("couleur.mark", "practice", lambda t: t.has_color()),
+    Step("couleur.click", "practice", _stopped, also="record"),
+    Step("couleur.check", "play", _played, enter=_mark_plays, also="practice"),
+    Step("couleur.end"),
 ], prepare=lambda t: t.create_macro())
 
-LOOPS = Chapter("boucles", "Répéter des actions", "Créer un bloc répété à l'intérieur d'une macro.", [
-    Step("Sélectionner les lignes",
-         "Cliquer sur la première ligne, puis, en maintenant <b>Maj</b>, sur la dernière.", "table",
-         lambda t: len(t.window._selected()) >= 2),
-    Step("Créer la répétition", "Cliquer sur <b>Répéter…</b>, indiquer le nombre de passages et valider.",
-         "loop", lambda t: any(a.type == m.LOOP_START for a in t.macro.actions), also="table"),
-    Step("Vérifier en lecture", "Cliquer sur <b>Lecture</b> et observer le bloc se répéter.",
-         "play", _played, enter=_mark_plays, also="practice"),
-    Step("Chapitre terminé",
-         "Les réglages de répétition situés sous la liste répètent, eux, la macro entière."),
+LOOPS = Chapter("boucles", [
+    Step("boucles.select", "table", lambda t: len(t.window._selected()) >= 2),
+    Step("boucles.create", "loop", lambda t: any(a.type == m.LOOP_START for a in t.macro.actions),
+         also="table"),
+    Step("boucles.check", "play", _played, enter=_mark_plays, also="practice"),
+    Step("boucles.end"),
 ], prepare=_sample)
 
-ORGANIZE = Chapter("rangement", "Ranger ses macros", "Favoris et dossiers.", [
-    Step("Ajouter aux favoris", "Cliquer sur l'étoile située à gauche du nom.", "star",
-         lambda t: t.macro.favorite),
-    Step("Créer un dossier",
-         "Ouvrir <b>Macro ▾</b>, choisir <b>Ranger dans un dossier…</b>, saisir un nom et valider.",
-         "menu", lambda t: bool(t.macro.folder)),
-    Step("La bibliothèque",
-         "La macro apparaît dans les favoris. La recherche porte sur le nom, la description et le "
-         "dossier. Le menu <b>Bibliothèque</b> permet la sauvegarde complète.", "library", interact=False),
+ORGANIZE = Chapter("rangement", [
+    Step("rangement.star", "star", lambda t: t.macro.favorite),
+    Step("rangement.folder", "menu", lambda t: bool(t.macro.folder)),
+    Step("rangement.library", "library", interact=False),
 ], prepare=_sample)
 
-SETTINGS = Chapter("parametres", "Paramètres", "Raccourcis, enregistrement, lecture et confort.", [
-    Step("Ouvrir les paramètres", "Cliquer sur <b>Paramètres</b>.", "settings",
-         lambda t: t.window.pages.currentWidget() is t.window.settings_host),
-    Step("Vue d'ensemble",
-         "<b>Raccourcis</b> : touches globales.<br><b>Enregistrement</b> : déplacements, caméra des jeux, "
-         "compte à rebours.<br><b>Lecture et cible</b> : programme visé.<br><b>Confort</b> : sons, "
-         "mini-barre, icône près de l'horloge.<br><br>Aucune modification n'est appliquée pendant la "
-         "formation.", "settings_page", interact=False),
-    Step("Revenir aux macros", "Cliquer sur <b>Retour aux macros</b>.", "back",
-         lambda t: t.window.pages.currentWidget() is t.window.editor),
+SETTINGS = Chapter("parametres", [
+    Step("parametres.open", "settings", lambda t: t.window.pages.currentWidget() is t.window.settings_host),
+    Step("parametres.overview", "settings_page", interact=False),
+    Step("parametres.back", "back", lambda t: t.window.pages.currentWidget() is t.window.editor),
 ], prepare=_sample)
 
 CHAPTERS = [BASICS, COLOR, LOOPS, ORGANIZE, SETTINGS]
@@ -198,9 +167,9 @@ class Coach(QWidget):
         for w in (self.progress, self.title, self.text):
             box.addWidget(w)
         row = QHBoxLayout()
-        self.quit = self._button("Quitter", tutorial.end)
-        self.restart = self._button("Recommencer", tutorial.restart)
-        self.next = self._button("Suivant", tutorial.advance)
+        self.quit = self._button(tr("coach.quit"), tutorial.end)
+        self.restart = self._button(tr("coach.restart"), tutorial.restart)
+        self.next = self._button(tr("coach.next"), tutorial.advance)
         self.next.setObjectName("accent")
         row.addWidget(self.quit)
         row.addWidget(self.restart)
@@ -282,6 +251,7 @@ class Tutorial(QObject):
         self.playing = False
         self.clock = 0.0
         self._geometry = None
+        self._scrolled = None
         self.coach = Coach(window.popup_root, self)
         self.play_timer = QTimer(self, singleShot=True)
         self.play_timer.timeout.connect(self._play_next)
@@ -320,9 +290,8 @@ class Tutorial(QObject):
         self.coach.text.setText(step.text.format(**keys))
         last = index == len(self.chapter.steps) - 1
         self.coach.next.setVisible(step.until is None)
-        self.coach.next.setText("Terminer" if last else "Commencer" if index == 0
-                                else "Suivant")
-        self.coach.quit.setText("Passer" if index == 0 else "Quitter")
+        self.coach.next.setText(tr("coach.done" if last else "coach.start" if index == 0 else "coach.next"))
+        self.coach.quit.setText(tr("coach.skip" if index == 0 else "coach.quit"))
         self.coach.restart.setVisible(index > 0)
         self._geometry = None
         self.tick()
@@ -344,6 +313,14 @@ class Tutorial(QObject):
             else:
                 self._enter(self.index + 1)
             return
+        layout = (self.index, self.window.scroll.widget().size().toTuple(),
+                  self.window.scroll.viewport().size().toTuple())
+        if self._scrolled != layout:  # petit écran : amener l'élément à l'écran
+            self._scrolled = layout
+            for name in (self.step.also, self.step.target):
+                widget = self.widgets().get(name)
+                if widget is not None and widget.isVisible():
+                    self.window.scroll.ensureWidgetVisible(widget, 8, 8)
         hole, extra = self._rect(self.step.target), self._rect(self.step.also)
         geometry = (QRect(hole), QRect(extra), self.window.popup_root.rect())
         if geometry != self._geometry:
@@ -384,7 +361,7 @@ class Tutorial(QObject):
     # ------------------------------------------------------------ actions simulées
     def create_macro(self) -> None:
         if self.macro is None:
-            self.macro = m.Macro(name="Macro d'entraînement")
+            self.macro = m.Macro(name=tr("macro.training_name"))
             self.window._show(self.macro)
             self.window._fill_library(self.macro.id)
 

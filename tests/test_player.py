@@ -8,7 +8,7 @@ from macro_recorder.core.player import IDLE, PAUSED, WAITING_FOCUS, Player, Play
 
 from fakes import FakeBackend
 
-OPT = PlayOptions(stop_binding={"vk": 0x78, "mods": []}, skip_vks=frozenset({0x78}))
+OPT = PlayOptions(stop_binding={"vk": 0x78, "mods": []}, hotkeys={"stop": {"vk": 0x78, "mods": []}})
 
 
 def held_macro(**kw):
@@ -30,7 +30,7 @@ def backend():
 
 def start(backend, macro, options=OPT):
     states = []
-    player = Player(backend, on_state=lambda s, r: states.append((s, r)))
+    player = Player(backend, on_state=lambda s, r: states.append((s, str(r))))
     assert player.play(macro, options)
     return player, states
 

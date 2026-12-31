@@ -6,7 +6,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
+from ..i18n import Message
 from . import model as m
+from .hotkeys import MODIFIER_VKS, matches
+from .log import log
 from .model import Action, Macro
 
 IDLE, PLAYING, PAUSED, WAITING_FOCUS = "idle", "playing", "paused", "waiting_focus"
@@ -33,7 +36,7 @@ class PlayOptions:
     require_focus: bool = True
     window_relative: bool = True
     stop_binding: dict | None = None
-    skip_vks: frozenset = frozenset()  # touches de raccourci : jamais rejouées
+    hotkeys: dict = field(default_factory=dict)  # combinaisons globales : jamais rejouées
     start_delay_s: float = 0
     library: dict = field(default_factory=dict)  # id -> Macro, pour « Lancer une macro »
 
@@ -67,6 +70,7 @@ class Player:
         self._keys: dict[tuple, None] = {}
         self._buttons: dict[str, None] = {}
         self._position: tuple | None = None
+        self._skipped: set = set()  # appuis non envoyés (raccourci global)
         self._camera_drag = False  # mouvements relatifs depuis le dernier clic droit enfoncé
 
     # --- commandes (appelables depuis n'importe quel thread) ---
@@ -98,12 +102,13 @@ class Player:
             self._thread.join(timeout)
 
     # --- thread de lecture ---
-    def _set_state(self, state: str, reason: str = "") -> None:
+    def _set_state(self, state: str, reason: object = "") -> None:
         self.state = state
         self.on_state(state, reason)
 
     def _run(self, macro: Macro, opt: PlayOptions) -> None:
-        reason = "Lecture terminée"
+        reason = Message("player.finished")
+        self._skipped = set()
         self._options = opt
         self._position = None
         try:
@@ -125,11 +130,13 @@ class Player:
                 if macro.duration_ms() == 0 and not macro.repeat_delay_ms:
                     self._sleep(0.01)
         except _Stop:
-            reason = "Lecture arrêtée"
+            reason = Message("player.stopped")
         except _Abort as exc:
-            reason = str(exc)
+            reason = exc.args[0]
+            log.warning("Lecture interrompue : %s", reason)
         except Exception as exc:  # affiché à l'utilisateur, jamais avalé
-            reason = f"Erreur de lecture : {exc}"
+            reason = Message("player.error", error=exc)
+            log.exception("Erreur de lecture")
         finally:
             self._release_all()
             self._set_state(IDLE, reason)
@@ -170,27 +177,28 @@ class Player:
     def _run_child(self, action: Action, speed: float, stack: tuple, repetition: int) -> None:
         child = self._options.library.get(action.macro_id)
         if not child:
-            raise _Abort(f"Macro introuvable : « {action.name} »")
+            raise _Abort(Message("player.missing_macro", name=action.name))
         if child.id in stack or len(stack) >= MAX_DEPTH:
-            raise _Abort(f"« {child.name} » s'appelle elle-même : lecture arrêtée")
+            raise _Abort(Message("player.recursion", name=child.name))
         for _ in range(action.times):
             self._sleep(0)
             self._run_actions(child, speed, stack + (child.id,), repetition)
 
     def _wait_color(self, action: Action, transform: Callable) -> None:
         x, y = transform(action.x, action.y)
-        waited = 0.0
+        # Temps réel écoulé (lecture du pixel comprise), pauses exclues.
+        started, blocked = time.perf_counter(), 0.0
         while True:
-            self._sleep(0)
+            blocked += self._checkpoint()
             found = self.backend.pixel(x, y)
             if found is not None and color_matches(found, action.color, action.tolerance):
                 return
-            if waited * 1000 >= action.timeout:
+            remaining = action.timeout / 1000 - (time.perf_counter() - started - blocked)
+            if remaining <= 0:
                 if action.keep_going:
                     return
-                raise _Abort(f"Couleur #{action.color:06X} non apparue en ({x}, {y})")
-            self._sleep(COLOR_POLL_S)
-            waited += COLOR_POLL_S
+                raise _Abort(Message("player.color_timeout", color=f"{action.color:06X}", x=x, y=y))
+            blocked += self._sleep(min(COLOR_POLL_S, remaining))
 
     def _transform(self, macro: Macro) -> Callable[[int, int], tuple]:
         """Recale les coordonnées si la fenêtre cible a bougé ou changé de taille."""
@@ -244,13 +252,16 @@ class Player:
             self._press_button(button)
         return time.perf_counter() - started
 
-    def _sleep(self, seconds: float) -> None:
-        deadline = time.perf_counter() + seconds
+    def _sleep(self, seconds: float) -> float:
+        """Attend ; renvoie la durée passée bloqué (pause, perte de focus)."""
+        deadline, total = time.perf_counter() + seconds, 0.0
         while True:
-            deadline += self._checkpoint()
+            blocked = self._checkpoint()
+            deadline += blocked
+            total += blocked
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
-                return
+                return total
             time.sleep(min(remaining, SLICE_S))
 
     # Chaque appui est noté AVANT l'envoi : même si l'envoi échoue, on le relâchera.
@@ -290,10 +301,22 @@ class Player:
         if settle:
             self._sleep(SETTLE_S)
 
+    def _is_global_hotkey(self, vk: int) -> bool:
+        """La touche, avec les modificateurs que la macro maintient, forme-t-elle un raccourci ?"""
+        pressed = {MODIFIER_VKS[k[0]] for k in self._keys if k[0] in MODIFIER_VKS}
+        return any(b["vk"] == vk and matches(b, pressed, action)
+                   for action, b in self._options.hotkeys.items())
+
     def _execute(self, a: Action, speed: float, transform: Callable) -> None:
         hold = max(MIN_HOLD_S, a.hold / 1000 / speed)
         if a.type in m.KEY_TYPES:
-            if a.vk in self._options.skip_vks:
+            key = (a.vk, a.scan, a.ext)
+            if a.type == m.KEY_UP and key in self._skipped:
+                self._skipped.discard(key)
+                return
+            if a.type != m.KEY_UP and self._is_global_hotkey(a.vk):
+                if a.type == m.KEY_DOWN:
+                    self._skipped.add(key)
                 return
             if a.type == m.KEY_UP:
                 self._release_key(a.vk, a.scan, a.ext)

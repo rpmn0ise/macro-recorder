@@ -17,7 +17,7 @@ OPT = dict(require_focus=False)
 
 def run(macro, backend, library=None):
     states = []
-    player = Player(backend, on_state=lambda s, r: states.append(r))
+    player = Player(backend, on_state=lambda s, r: states.append(str(r)))
     assert player.play(macro, PlayOptions(library=library or {}, **OPT))
     player.join(5)
     assert not player.running and not backend.keys and not backend.buttons

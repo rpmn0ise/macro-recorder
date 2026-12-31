@@ -8,6 +8,8 @@ import time
 from typing import Callable
 
 from ..core.events import InputEvent
+from ..core.log import log
+from ..i18n import tr
 from . import defs as d
 from .api import HOOKPROC, kernel32, user32
 from .backend import key_name
@@ -23,9 +25,12 @@ class InputThread:
     Le rappel doit rester très court : Windows retire un hook trop lent.
     """
 
-    def __init__(self, on_event: Callable[[InputEvent], bool]):
+    def __init__(self, on_event: Callable[[InputEvent], bool],
+                 on_error: Callable[[str], None] = lambda message: None):
         self.on_event = on_event
+        self.on_error = on_error
         self.error = ""
+        self._reported: set = set()
         self._ready = threading.Event()
         self._thread_id = 0
         self._thread: threading.Thread | None = None
@@ -35,7 +40,18 @@ class InputThread:
         self._thread = threading.Thread(target=self._run, name="capture", daemon=True)
         self._thread.start()
         if not self._ready.wait(5) or self.error:
-            raise OSError(self.error or "le thread de capture ne répond pas")
+            raise OSError(self.error or tr("win.thread_timeout"))
+
+    def _report(self, exc: Exception) -> None:
+        """Journalise et signale chaque erreur distincte une seule fois (le hook doit rester rapide)."""
+        self.error = str(exc)
+        key = (type(exc).__name__, self.error)
+        if key in self._reported:
+            return
+        self._reported.add(key)
+        log.error("Erreur de capture : %s: %s", *key, exc_info=exc)
+        if self._ready.is_set():  # au démarrage, start() lève l'erreur lui-même
+            self.on_error(f"{key[0]} : {key[1]}")
 
     def stop(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -61,7 +77,7 @@ class InputThread:
                     if self.on_event(ev):
                         return 1
             except Exception as exc:  # une exception ne doit jamais bloquer le clavier
-                self.error = str(exc)
+                self._report(exc)
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
     def _mouse(self, code: int, wparam: int, lparam: int) -> int:
@@ -88,7 +104,7 @@ class InputThread:
                             ev.own_window = self._own(user32.GetForegroundWindow())
                         self.on_event(ev)
             except Exception as exc:
-                self.error = str(exc)
+                self._report(exc)
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
     def _raw(self, handle: int) -> None:
@@ -112,7 +128,7 @@ class InputThread:
             for kind, callback in zip((d.WH_KEYBOARD_LL, d.WH_MOUSE_LL), self._callbacks):
                 hook = user32.SetWindowsHookExW(kind, callback, module, 0)
                 if not hook:
-                    raise OSError(C.get_last_error(), "installation du hook impossible")
+                    raise OSError(C.get_last_error(), tr("win.hook_failed"))
                 hooks.append(hook)
             # Fenêtre « message only » (HWND_MESSAGE = -3) qui reçoit le Raw Input.
             window = user32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0,
@@ -120,17 +136,17 @@ class InputThread:
             device = d.RAWINPUTDEVICE(1, 2, 0x100, window)  # souris, RIDEV_INPUTSINK
             if not window or not user32.RegisterRawInputDevices(
                     C.byref(device), 1, C.sizeof(device)):
-                raise OSError(C.get_last_error(), "Raw Input indisponible")
+                raise OSError(C.get_last_error(), tr("win.raw_failed"))
             self._ready.set()
             while user32.GetMessageW(C.byref(msg), None, 0, 0) > 0:
                 if msg.message == d.WM_INPUT:
                     try:
                         self._raw(msg.lParam)
                     except Exception as exc:
-                        self.error = str(exc)
+                        self._report(exc)
                 user32.DispatchMessageW(C.byref(msg))
         except Exception as exc:
-            self.error = str(exc)
+            self._report(exc)
             self._ready.set()
         finally:
             for hook in hooks:

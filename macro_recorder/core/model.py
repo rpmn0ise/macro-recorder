@@ -5,6 +5,9 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 
+from ..i18n import tr
+from .hotkeys import key_label
+
 FORMAT_VERSION = 1
 MAX_ACTIONS = 500_000
 MAX_DELAY_MS = 24 * 3600 * 1000
@@ -18,8 +21,6 @@ TYPES = (MOVE, MOVE_REL, MOUSE_DOWN, MOUSE_UP, CLICK, KEY_DOWN, KEY_UP, KEY_TAP,
 MOUSE_TYPES = (MOUSE_DOWN, MOUSE_UP, CLICK)
 KEY_TYPES = (KEY_DOWN, KEY_UP, KEY_TAP)
 BUTTONS = ("left", "right", "middle", "x1", "x2")
-BUTTON_LABELS = {"left": "gauche", "right": "droit", "middle": "milieu",
-                 "x1": "latéral 1", "x2": "latéral 2"}
 
 
 class MacroError(ValueError):
@@ -78,7 +79,7 @@ class Action:
     @classmethod
     def from_dict(cls, data: object) -> "Action":
         if not isinstance(data, dict) or data.get("type") not in TYPES:
-            raise MacroError("action inconnue ou mal formée")
+            raise MacroError(tr("error.unknown_action"))
         action = cls(type=data["type"])
         limits = {"delay": (0, MAX_DELAY_MS), "hold": (0, MAX_DELAY_MS),
                   "x": (-100_000, 100_000), "y": (-100_000, 100_000),
@@ -92,59 +93,51 @@ class Action:
             if key in limits:
                 low, high = limits[key]
                 if type(value) is not int or not low <= value <= high:
-                    raise MacroError(f"valeur invalide pour « {key} »")
+                    raise MacroError(tr("error.bad_value", key=key))
             elif key in ("ext", "horizontal", "keep_going"):
                 if type(value) is not bool:
-                    raise MacroError(f"valeur invalide pour « {key} »")
+                    raise MacroError(tr("error.bad_value", key=key))
             elif key == "button":
                 if value not in BUTTONS:
-                    raise MacroError("bouton de souris inconnu")
+                    raise MacroError(tr("error.unknown_button"))
             elif not isinstance(value, str) or len(value) > 120:
-                raise MacroError("texte d'action invalide")
+                raise MacroError(tr("error.bad_text"))
             setattr(action, key, value)
         if action.type in KEY_TYPES and not (action.vk or action.scan):
-            raise MacroError("touche non définie")
+            raise MacroError(tr("error.no_key"))
         return action
 
     def label(self) -> str:
-        button = BUTTON_LABELS.get(self.button, self.button)
-        key = self.name or f"VK {self.vk}"
-        held = f"  · maintenu {self.hold} ms" if self.hold >= 300 else ""
-        if self.type == MOVE:
-            return f"Déplacement ({self.x}, {self.y})"
-        if self.type == MOVE_REL:
-            return f"Mouvement relatif ({self.dx:+}, {self.dy:+})"
-        if self.type == CLICK:
-            return f"Clic {button} ({self.x}, {self.y}){held}"
-        if self.type == MOUSE_DOWN:
-            return f"Enfoncer clic {button} ({self.x}, {self.y})"
-        if self.type == MOUSE_UP:
-            return f"Relâcher clic {button} ({self.x}, {self.y})"
-        if self.type == KEY_TAP:
-            return f"Touche {key}{held}"
-        if self.type == KEY_DOWN:
-            return f"Enfoncer {key}"
-        if self.type == KEY_UP:
-            return f"Relâcher {key}"
-        if self.type == SCROLL:
-            axis = "horizontale " if self.horizontal else ""
-            return f"Molette {axis}{self.amount / 120:+g}"
-        if self.type == WAIT_COLOR:
-            after = "puis continuer" if self.keep_going else "sinon arrêt"
-            return (f"Attendre la couleur #{self.color:06X} en ({self.x}, {self.y})"
-                    f"  · {self.timeout / 1000:g} s, {after}")
-        if self.type == LOOP_START:
-            return f"Répéter × {self.times}"
-        if self.type == LOOP_END:
-            return "Fin de la répétition"
-        if self.type == RUN_MACRO:
-            return f"Lancer « {self.name or 'macro ?'} » × {self.times}"
-        return "Attendre"
+        t = self.type
+        where = {"x": self.x, "y": self.y}
+        held = tr("label.held", ms=self.hold) if self.hold >= 300 else ""
+        if t in MOUSE_TYPES:
+            button = tr(f"button.{self.button}")
+            key = {CLICK: "click", MOUSE_DOWN: "mouse_down", MOUSE_UP: "mouse_up"}[t]
+            return tr(f"label.{key}", button=button, held=held, **where)
+        if t in KEY_TYPES:
+            return tr(f"label.{t}", key=key_label(self.vk, self.name), held=held)
+        if t == MOVE:
+            return tr("label.move", **where)
+        if t == MOVE_REL:
+            return tr("label.move_rel", dx=f"{self.dx:+}", dy=f"{self.dy:+}")
+        if t == SCROLL:
+            return tr("label.hscroll" if self.horizontal else "label.scroll", amount=f"{self.amount / 120:+g}")
+        if t == WAIT_COLOR:
+            return tr("label.color_continue" if self.keep_going else "label.color_stop",
+                      color=f"{self.color:06X}", seconds=f"{self.timeout / 1000:g}", **where)
+        if t == LOOP_START:
+            return tr("label.loop_start", times=self.times)
+        if t == LOOP_END:
+            return tr("label.loop_end")
+        if t == RUN_MACRO:
+            return tr("label.run_macro", name=self.name or tr("label.unknown_macro"), times=self.times)
+        return tr("label.wait")
 
 
 @dataclass
 class Macro:
-    name: str = "Nouvelle macro"
+    name: str = field(default_factory=lambda: tr("macro.default_name"))
     description: str = ""
     actions: list = field(default_factory=list)
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -201,10 +194,10 @@ class Macro:
     @classmethod
     def from_dict(cls, data: object) -> "Macro":
         if not isinstance(data, dict) or data.get("format") != FORMAT_VERSION:
-            raise MacroError("format de macro non reconnu")
+            raise MacroError(tr("error.format"))
         actions = data.get("actions")
         if not isinstance(actions, list) or len(actions) > MAX_ACTIONS:
-            raise MacroError("liste d'actions invalide")
+            raise MacroError(tr("error.action_list"))
         try:
             window = data.get("window")
             if window is not None:
@@ -213,7 +206,7 @@ class Macro:
             if len(macro_id) != 32 or any(c not in "0123456789abcdef" for c in macro_id):
                 macro_id = uuid.uuid4().hex  # jamais de chemin arbitraire depuis un import
             return cls(
-                name=str(data.get("name", "Sans nom"))[:120],
+                name=str(data.get("name", tr("macro.unnamed")))[:120],
                 description=str(data.get("description", ""))[:2000],
                 actions=[Action.from_dict(a) for a in actions],
                 id=macro_id,
@@ -231,7 +224,7 @@ class Macro:
                 last_used=float(data.get("last_used", 0.0)),
             )
         except (TypeError, KeyError, ValueError, OverflowError) as exc:
-            raise MacroError(f"macro invalide : {exc}") from exc
+            raise MacroError(tr("error.bad_macro", error=exc)) from exc
 
 
 def _clean_hotkey(value) -> dict | None:

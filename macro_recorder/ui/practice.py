@@ -5,6 +5,7 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPolygonF
 from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QWidget
 
+from ..i18n import tr
 from .theme import ACCENT
 
 MENU_DELAY_MS = 1500
@@ -35,15 +36,16 @@ class PracticeZone(QFrame):
         super().__init__(objectName="practice")
         self.setFixedWidth(270)
         self.setMinimumHeight(210)
-        title = QLabel("Zone d'entraînement", self, objectName="cardTitle")
+        title = QLabel(tr("practice.title"), self, objectName="cardTitle")
         title.move(16, 12)
-        note = QLabel("Simulation : rien n'est envoyé à Windows.", self, objectName="muted")
+        note = QLabel(tr("practice.note"), self, objectName="muted")
+        note.setStyleSheet("font-size: 11px;")
         note.move(16, 36)
         self.buttons: dict[str, QPushButton] = {}
         for i, name in enumerate(("1", "2", "3")):
-            self._button(name, f"Bouton {name}", 16 + i * 82, 66, 74)
-        self._button("menu", "Ouvrir le menu", 16, 118, 238)
-        self._button("ok", "Valider", 16, 164, 238)
+            self._button(name, tr("practice.button", number=name), 16 + i * 82, 66, 74)
+        self._button("menu", tr("practice.menu"), 16, 118, 238)
+        self._button("ok", tr("practice.ok"), 16, 164, 238)
         self.buttons["ok"].setStyleSheet(f"background: {MENU_COLOR}; color: white; font-weight: 700;")
         self.menu_timer = QTimer(self, singleShot=True, interval=MENU_DELAY_MS)
         self.menu_timer.timeout.connect(self.buttons["ok"].show)

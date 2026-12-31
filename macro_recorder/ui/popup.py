@@ -5,8 +5,10 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QEventLoop, QStandardPaths, Qt, QUrl
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog, QFrame, QGridLayout,
-                               QInputDialog, QLabel, QSplitter,
+                               QInputDialog, QLabel, QScrollArea, QSplitter,
                                QVBoxLayout, QWidget)
+
+from ..i18n import tr
 
 
 class Overlay(QWidget):
@@ -22,8 +24,17 @@ class Overlay(QWidget):
         inner.addWidget(QLabel(dialog.windowTitle(), objectName="popupTitle"))
         dialog.setWindowFlags(Qt.Widget)
         inner.addWidget(dialog)
+        # Petit écran ou mise à l'échelle : le dialogue défile au lieu d'être coupé.
+        holder = QWidget()
+        QGridLayout(holder).addWidget(card, 0, 0, Qt.AlignCenter)
+        scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        scroll.setWidget(holder)
+        holder.setAutoFillBackground(False)
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
         grid = QGridLayout(self)
-        grid.addWidget(card, 0, 0, Qt.AlignCenter)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.addWidget(scroll, 0, 0)
         root.installEventFilter(self)
 
     def eventFilter(self, watched, event):
@@ -73,12 +84,13 @@ def _message(parent, title: str, text: str, choices: bool, yes: str = "OK") -> b
     label = QLabel(text, wordWrap=True)
     label.setTextFormat(Qt.PlainText)
     label.setMinimumWidth(380)
+    dialog.setMinimumWidth(380)
     layout.addWidget(label)
     buttons = QDialogButtonBox()
     accept = buttons.addButton(yes, QDialogButtonBox.AcceptRole)
     accept.setObjectName("accent")
     if choices:
-        buttons.addButton("Annuler", QDialogButtonBox.RejectRole)
+        buttons.addButton(tr("common.cancel"), QDialogButtonBox.RejectRole)
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     layout.addWidget(buttons)
@@ -89,15 +101,16 @@ def warn(parent, title: str, text: str) -> None:
     _message(parent, title, text, False)
 
 
-def ask(parent, title: str, text: str, yes: str = "Oui") -> bool:
-    return _message(parent, title, text, True, yes)
+def ask(parent, title: str, text: str, yes: str = "") -> bool:
+    return _message(parent, title, text, True, yes or tr("common.yes"))
 
 
 def _input(parent, title: str, label: str) -> QInputDialog:
     dialog = QInputDialog()
     dialog.setWindowTitle(title)
     dialog.setLabelText(label)
-    dialog.setCancelButtonText("Annuler")
+    dialog.setCancelButtonText(tr("common.cancel"))
+    dialog.setOkButtonText(tr("common.ok"))
     dialog.setMinimumWidth(360)
     return dialog
 
@@ -112,7 +125,7 @@ def get_int(parent, title: str, label: str, value: int, low: int, high: int) -> 
 
 
 def get_folder(parent, choices: list, current: str) -> tuple[str, bool]:
-    dialog = _input(parent, "Dossier", "Nom du dossier (vide = aucun) :")
+    dialog = _input(parent, tr("file.folder"), tr("file.folder_label"))
     dialog.setComboBoxItems(choices)
     dialog.setComboBoxEditable(True)
     dialog.setTextValue(current)
@@ -126,10 +139,11 @@ def pick_file(parent, title: str, pattern: str, save_name: str = "") -> str:
     dialog.setOption(QFileDialog.DontConfirmOverwrite)  # confirmé ci-dessous, dans la fenêtre
     dialog.setWindowTitle(title)
     dialog.setNameFilter(pattern)
-    dialog.setMinimumSize(760, 440)
-    for label, text in ((QFileDialog.LookIn, "Dossier :"), (QFileDialog.FileName, "Nom :"),
-                        (QFileDialog.FileType, "Type :"), (QFileDialog.Reject, "Annuler"),
-                        (QFileDialog.Accept, "Enregistrer" if save_name else "Ouvrir")):
+    area = parent.window().size()
+    dialog.setMinimumSize(min(760, max(480, area.width() - 120)), min(440, max(260, area.height() - 150)))
+    for label, text in ((QFileDialog.LookIn, tr("file.look_in")), (QFileDialog.FileName, tr("file.name")),
+                        (QFileDialog.FileType, tr("file.type")), (QFileDialog.Reject, tr("common.cancel")),
+                        (QFileDialog.Accept, tr("file.save" if save_name else "file.open"))):
         dialog.setLabelText(label, text)
     splitter = dialog.findChild(QSplitter)
     if splitter:
@@ -149,6 +163,7 @@ def pick_file(parent, title: str, pattern: str, save_name: str = "") -> str:
         return ""
     path = dialog.selectedFiles()[0]
     if save_name and Path(path).exists() and not ask(
-            parent, "Remplacer le fichier", f"{Path(path).name} existe déjà. Le remplacer ?", "Remplacer"):
+            parent, tr("file.overwrite_title"), tr("file.overwrite_text", name=Path(path).name),
+            tr("dlg.replace")):
         return ""
     return path

@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes as C
 import os
 
+from ..i18n import tr
 from . import defs as d
 from .api import ENUMPROC, gdi32, kernel32, user32
 
@@ -40,8 +41,7 @@ class WinBackend:
 
     def _send(self, item: d.INPUT) -> None:
         if user32.SendInput(1, C.byref(item), C.sizeof(d.INPUT)) != 1:
-            raise OSError(C.get_last_error(),
-                          "Windows a refusé l'événement (fenêtre lancée en administrateur ?)")
+            raise OSError(C.get_last_error(), tr("win.refused"))
 
     def _mouse(self, flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> None:
         item = d.INPUT(type=d.INPUT_MOUSE)

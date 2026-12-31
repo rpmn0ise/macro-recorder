@@ -5,12 +5,13 @@ import copy
 import sys
 
 from PySide6.QtCore import Qt, QTime, QTimer, Signal
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QPushButton, QScrollArea, QSpinBox, QTimeEdit, QVBoxLayout, QWidget)
 
+from ..i18n import NAMES, tr
 from ..core import model as m
-from ..core.hotkeys import ACTION_LABELS, ACTIONS, MODIFIER_VKS, describe
+from ..core.hotkeys import ACTIONS, MODIFIER_VKS, action_label, describe, key_label, single_letter
 from ..core.settings import valid_hotkeys
 from . import popup
 
@@ -28,11 +29,13 @@ class KeyButton(QPushButton):
 
     def _show(self) -> None:
         if self.listening:
-            self.setText("Appuie sur une touche…")
+            self.setText(tr("keys.press"))
         elif self.binding.get("vk") or self.binding.get("scan"):
-            self.setText(describe({"mods": self.binding.get("mods", []), "name": self.binding["name"]}))
+            self.setText(describe({"mods": self.binding.get("mods", []), "vk": self.binding["vk"],
+                                   "name": self.binding["name"]}) if self.binding.get("vk")
+                         else key_label(0, self.binding["name"]))
         else:
-            self.setText("Choisir une touche")
+            self.setText(tr("keys.choose"))
 
     def _listen(self) -> None:
         self.listening = True
@@ -86,7 +89,8 @@ class KeyButton(QPushButton):
 
 def _buttons(dialog: QDialog, layout) -> None:
     box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-    box.button(QDialogButtonBox.Cancel).setText("Annuler")
+    box.button(QDialogButtonBox.Cancel).setText(tr("common.cancel"))
+    box.button(QDialogButtonBox.Ok).setText(tr("common.ok"))
     box.accepted.connect(dialog.accept)
     box.rejected.connect(dialog.reject)
     layout.addWidget(box)
@@ -116,8 +120,8 @@ class ColorField(QWidget):
         row.addWidget(self.swatch)
         row.addWidget(self.edit)
         layout.addLayout(row)
-        self.here = QPushButton("Lire la couleur en X, Y (dans 3 s)")
-        self.mouse = QPushButton("Prendre le point sous la souris (dans 3 s)")
+        self.here = QPushButton(tr("color.read_here"))
+        self.mouse = QPushButton(tr("color.read_mouse"))
         self.here.clicked.connect(lambda: self._start(False))
         self.mouse.clicked.connect(lambda: self._start(True))
         layout.addWidget(self.here)
@@ -151,7 +155,7 @@ class ColorField(QWidget):
                 w.setWindowOpacity(1.0)
         QApplication.beep()
         if color is None:
-            popup.warn(self, "Pipette", "Couleur illisible à cet endroit.")
+            popup.warn(self, tr("color.picker"), tr("color.unreadable"))
             return
         self.x.setValue(x)
         self.y.setValue(y)
@@ -159,28 +163,24 @@ class ColorField(QWidget):
 
 
 class ActionDialog(QDialog):
-    TYPES = ((m.CLICK, "Clic"), (m.KEY_TAP, "Touche"), (m.WAIT, "Attendre"),
-             (m.WAIT_COLOR, "Attendre une couleur"), (m.RUN_MACRO, "Lancer une macro"),
-             (m.LOOP_START, "Début de répétition"), (m.LOOP_END, "Fin de répétition"),
-             (m.MOVE, "Déplacement"), (m.SCROLL, "Molette"), (m.MOUSE_DOWN, "Enfoncer un bouton"),
-             (m.MOUSE_UP, "Relâcher un bouton"), (m.KEY_DOWN, "Enfoncer une touche"),
-             (m.KEY_UP, "Relâcher une touche"), (m.MOVE_REL, "Mouvement relatif"))
+    TYPES = (m.CLICK, m.KEY_TAP, m.WAIT, m.WAIT_COLOR, m.RUN_MACRO, m.LOOP_START, m.LOOP_END,
+             m.MOVE, m.SCROLL, m.MOUSE_DOWN, m.MOUSE_UP, m.KEY_DOWN, m.KEY_UP, m.MOVE_REL)
 
     def __init__(self, parent, action: m.Action | None = None, backend=None, macros=(), title=""):
         super().__init__(parent)
-        self.setWindowTitle(title or ("Modifier l'action" if action else "Ajouter une action"))
+        self.setWindowTitle(title or tr("act.edit_title" if action else "act.add_title"))
         self.setMinimumWidth(380)
         a = copy.copy(action) if action else m.Action(m.CLICK, delay=500, hold=50)
         layout = QVBoxLayout(self)
         self.form = form = QFormLayout()
         layout.addLayout(form)
         self.type = QComboBox()
-        for value, label in self.TYPES:
-            self.type.addItem(label, value)
+        for value in self.TYPES:
+            self.type.addItem(tr(f"type.{value}"), value)
         self.type.setCurrentIndex(self.type.findData(a.type))
         self.button = QComboBox()
         for value in m.BUTTONS:
-            self.button.addItem(m.BUTTON_LABELS[value].capitalize(), value)
+            self.button.addItem(tr(f"button.title.{value}"), value)
         self.button.setCurrentIndex(m.BUTTONS.index(a.button))
         key_name = a.name if a.type in m.KEY_TYPES else ""
         self.key = KeyButton({"vk": a.vk, "scan": a.scan, "ext": a.ext, "name": key_name}, False)
@@ -190,7 +190,7 @@ class ActionDialog(QDialog):
         self.macro.setCurrentIndex(max(0, self.macro.findData(a.macro_id)))
         x, y = _spin(-100_000, 100_000, a.x), _spin(-100_000, 100_000, a.y)
         self.color = ColorField(a.color, backend, x, y)
-        self.keep = QCheckBox("Continuer quand même si elle n'apparaît pas")
+        self.keep = QCheckBox(tr("act.keep"))
         self.keep.setChecked(a.keep_going)
         self.fields = {
             "delay": _spin(0, m.MAX_DELAY_MS, a.delay, " ms"),
@@ -198,20 +198,16 @@ class ActionDialog(QDialog):
             "x": x, "y": y,
             "dx": _spin(-100_000, 100_000, a.dx), "dy": _spin(-100_000, 100_000, a.dy),
             "hold": _spin(0, m.MAX_DELAY_MS, a.hold, " ms"),
-            "amount": _spin(-1000, 1000, int(a.amount / 120), " crans"),
+            "amount": _spin(-1000, 1000, int(a.amount / 120), tr("act.notches")),
             "color": self.color,
             "tolerance": _spin(0, 255, a.tolerance),
             "timeout": _spin(0, 86_400, a.timeout // 1000, " s"),
             "keep_going": self.keep,
             "times": _spin(1, 1_000_000, a.times, " ×"),
         }
-        labels = {"delay": "Délai avant", "button": "Bouton", "name": "Touche", "macro_id": "Macro",
-                  "x": "X", "y": "Y", "dx": "Décalage X", "dy": "Décalage Y", "hold": "Durée d'appui",
-                  "amount": "Défilement (+ haut)", "color": "Couleur", "tolerance": "Tolérance",
-                  "timeout": "Attendre au plus", "keep_going": "", "times": "Nombre de fois"}
-        form.addRow("Type", self.type)
+        form.addRow(tr("field.type"), self.type)
         for key, widget in self.fields.items():
-            form.addRow(labels[key], widget)
+            form.addRow("" if key == "keep_going" else tr(f"field.{key}"), widget)
         self.original = a
         self.type.currentIndexChanged.connect(self._refresh)
         _buttons(self, layout)
@@ -249,13 +245,13 @@ class ActionDialog(QDialog):
         kind = self.type.currentData()
         problem = ""
         if kind in m.KEY_TYPES and not (self.key.binding["vk"] or self.key.binding["scan"]):
-            problem = "Choisis d'abord une touche."
+            problem = tr("act.need_key")
         elif kind == m.WAIT_COLOR and self.color.value() is None:
-            problem = "La couleur s'écrit sous la forme #RRGGBB."
+            problem = tr("act.need_color")
         elif kind == m.RUN_MACRO and self.macro.currentData() is None:
-            problem = "Aucune autre macro à lancer."
+            problem = tr("act.need_macro")
         if problem:
-            popup.warn(self, "Action incomplète", problem)
+            popup.warn(self, tr("act.incomplete"), problem)
             return
         super().accept()
 
@@ -267,9 +263,9 @@ class SettingsPage(QWidget):
     cancelled = Signal()
     capturing = Signal(bool)
 
-    def __init__(self, settings, processes=()):
+    def __init__(self, settings, processes=(), confirm=lambda bindings: True):
         super().__init__()
-        self.settings = settings
+        self.settings, self.confirm = settings, confirm
         self.bindings = copy.deepcopy(settings.hotkeys)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -278,7 +274,7 @@ class SettingsPage(QWidget):
         outer.addWidget(scroll, 1)
         content = QWidget()
         scroll.setWidget(content)
-        columns = QHBoxLayout(content)
+        columns = self.columns = QBoxLayout(QBoxLayout.LeftToRight, content)
         columns.setContentsMargins(0, 0, 0, 0)
         columns.setSpacing(18)
         sides = [QVBoxLayout(), QVBoxLayout()]
@@ -305,71 +301,85 @@ class SettingsPage(QWidget):
             box.setChecked(value)
             return box
 
-        keys = card(0, "Raccourcis")
+        keys = card(0, tr("set.hotkeys"))
         for action in ACTIONS:
             button = KeyButton(self.bindings[action], True)
             button.capturing.connect(self.capturing)
-            keys.addRow(ACTION_LABELS[action], button)
-        record = card(1, "Enregistrement")
-        self.moves = check("Enregistrer les déplacements de souris", settings.record_moves)
+            keys.addRow(action_label(action), button)
+        record = card(1, tr("set.recording"))
+        self.moves = check(tr("set.moves"), settings.record_moves)
         self.interval = _spin(5, 100, settings.move_interval_ms, " ms")
         self.camera = QComboBox()
-        for value, label in (("never", "Non (bureau et logiciels)"),
-                             ("right_button", "Pendant le clic droit (ex. Roblox)"),
-                             ("always", "Toujours (vue subjective / Shift Lock)")):
+        for value, label in (("never", tr("set.camera_never")),
+                             ("right_button", tr("set.camera_right")),
+                             ("always", tr("set.camera_always"))):
             self.camera.addItem(label, value)
         self.camera.setCurrentIndex(self.camera.findData(settings.camera_mode))
-        self.alt_tab = check("Ne pas enregistrer les Alt+Tab", settings.ignore_alt_tab)
+        self.alt_tab = check(tr("set.alt_tab"), settings.ignore_alt_tab)
         self.record_delay = _spin(0, 30, settings.record_delay_s, " s")
         record.addRow(self.moves)
-        record.addRow("Précision des déplacements", self.interval)
-        record.addRow("Caméra (jeux)", self.camera)
+        record.addRow(tr("set.precision"), self.interval)
+        record.addRow(tr("set.camera"), self.camera)
         record.addRow(self.alt_tab)
-        record.addRow("Compte à rebours", self.record_delay)
+        record.addRow(tr("set.countdown"), self.record_delay)
 
-        playback = card(1, "Lecture et cible")
+        playback = card(1, tr("set.playback"))
         self.delay = _spin(0, 30, settings.start_delay_s, " s")
-        self.use_target = check("Cibler un processus précis", settings.use_target)
+        self.use_target = check(tr("set.use_target"), settings.use_target)
         self.target = QComboBox()
         self.target.setEditable(True)
         self.target.addItems(list(processes))
         self.target.setCurrentText(settings.target_process)
-        self.target.lineEdit().setPlaceholderText("ex. notepad.exe")
-        self.focus = check("Mettre en attente si la cible n'est pas au premier plan", settings.require_focus)
-        self.relative = check("Recaler les clics si la fenêtre cible a bougé", settings.window_relative)
-        playback.addRow("Compte à rebours", self.delay)
+        self.target.lineEdit().setPlaceholderText(tr("set.target_placeholder"))
+        self.focus = check(tr("set.focus"), settings.require_focus)
+        self.relative = check(tr("set.relative"), settings.window_relative)
+        playback.addRow(tr("set.countdown"), self.delay)
         playback.addRow(self.use_target)
-        playback.addRow("Processus cible", self.target)
+        playback.addRow(tr("set.target"), self.target)
         playback.addRow(self.focus)
         playback.addRow(self.relative)
         for widget in (self.target, self.focus, self.relative):
             widget.setEnabled(settings.use_target)
             self.use_target.toggled.connect(widget.setEnabled)
 
-        comfort = card(0, "Confort")
-        self.sounds = check("Sons au début et à la fin", settings.sounds)
-        self.minibar = check("Afficher la mini-barre", settings.show_minibar)
-        self.tray = check("Fermer la fenêtre la réduit près de l'horloge", settings.close_to_tray)
+        comfort = card(0, tr("set.comfort"))
+        self.sounds = check(tr("set.sounds"), settings.sounds)
+        self.minibar = check(tr("set.minibar"), settings.show_minibar)
+        self.tray = check(tr("set.tray"), settings.close_to_tray)
         for widget in (self.sounds, self.minibar, self.tray):
             comfort.addRow(widget)
+        self.language = QComboBox()
+        for code, name in NAMES.items():
+            self.language.addItem(name, code)
+        self.language.setCurrentIndex(self.language.findData(settings.language))
+        comfort.addRow(tr("set.language"), self.language)
         for side in sides:
             side.addStretch()
         row = QHBoxLayout()
         row.addStretch()
-        cancel = QPushButton("Annuler")
+        cancel = QPushButton(tr("common.cancel"))
         cancel.clicked.connect(lambda _=False: self.cancelled.emit())
-        apply = QPushButton("Enregistrer les paramètres", objectName="accent")
+        apply = QPushButton(tr("set.save"), objectName="accent")
         apply.clicked.connect(lambda _=False: self.apply())
         row.addWidget(cancel)
         row.addWidget(apply)
         outer.addLayout(row)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)  # une seule colonne quand la place manque
+        self.columns.setDirection(QBoxLayout.TopToBottom if self.width() < 760 else QBoxLayout.LeftToRight)
+
     def apply(self):
         if self.use_target.isChecked() and not self.target.currentText().strip():
-            popup.warn(self, "Processus cible", "Choisis ou saisis un processus, ou désactive le ciblage.")
+            popup.warn(self, tr("set.target"), tr("set.need_target"))
+            return
+        if any(single_letter(b) for b in self.bindings.values()):
+            popup.warn(self, tr("set.hotkeys"), tr("hotkey.single_letter"))
             return
         if not valid_hotkeys(self.bindings):
-            popup.warn(self, "Raccourcis", "Chaque raccourci doit utiliser une touche différente.")
+            popup.warn(self, tr("set.hotkeys"), tr("hotkey.distinct"))
+            return
+        if not self.confirm(self.bindings):
             return
         s = self.settings
         s.hotkeys = self.bindings
@@ -386,20 +396,21 @@ class SettingsPage(QWidget):
         s.sounds = self.sounds.isChecked()
         s.show_minibar = self.minibar.isChecked()
         s.close_to_tray = self.tray.isChecked()
+        s.language = self.language.currentData()
         self.saved.emit()
 
 
 class HotkeyDialog(QDialog):
     def __init__(self, parent, name: str, binding: dict | None):
         super().__init__(parent)
-        self.setWindowTitle("Raccourci de la macro")
+        self.setWindowTitle(tr("hk.title"))
         self.setMinimumWidth(360)
         self.binding = copy.deepcopy(binding) if binding else {"vk": 0, "mods": [], "name": ""}
         self.removed = False
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(f"Lancer « {name} » avec :"))
+        layout.addWidget(QLabel(tr("hk.run", name=name)))
         layout.addWidget(KeyButton(self.binding, True))
-        remove = QPushButton("Retirer le raccourci")
+        remove = QPushButton(tr("hk.remove"))
         remove.clicked.connect(self._remove)
         layout.addWidget(remove)
         _buttons(self, layout)
@@ -415,36 +426,35 @@ class HotkeyDialog(QDialog):
 class AccelerateDialog(QDialog):
     def __init__(self, parent, repeat_ms: int, change_ms: int):
         super().__init__(parent)
-        self.setWindowTitle("Accélérer la macro")
+        self.setWindowTitle(tr("acc.title"))
         layout = QVBoxLayout(self)
-        note = QLabel("Retire les trajets de souris et plafonne les attentes.\n"
-                      "Les chargements (2 s et plus) et les attentes ajoutées sont conservés.")
+        note = QLabel(tr("acc.note"))
         layout.addWidget(note)
         form = QFormLayout()
         layout.addLayout(form)
         self.repeat = _spin(0, 60_000, repeat_ms, " ms")
         self.change = _spin(0, 60_000, change_ms, " ms")
-        form.addRow("Clic répété au même endroit", self.repeat)
-        form.addRow("Clic ailleurs (menu possible)", self.change)
+        form.addRow(tr("acc.repeat"), self.repeat)
+        form.addRow(tr("acc.change"), self.change)
         _buttons(self, layout)
 
 
 class ScheduleDialog(QDialog):
     def __init__(self, parent, name: str):
         super().__init__(parent)
-        self.setWindowTitle("Programmer la lecture")
+        self.setWindowTitle(tr("sch.title"))
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(f"« {name} » démarrera (laisse l'outil ouvert et le PC allumé) :"))
+        layout.addWidget(QLabel(tr("sch.intro", name=name)))
         form = QFormLayout()
         layout.addLayout(form)
         self.mode = QComboBox()
-        self.mode.addItems(["Dans un délai", "À une heure précise"])
+        self.mode.addItems([tr("sch.in"), tr("sch.at")])
         self.minutes = _spin(1, 1440, 5, " min")
         self.clock = QTimeEdit(QTime.currentTime().addSecs(300))
         self.clock.setDisplayFormat("HH:mm")
-        form.addRow("Quand", self.mode)
-        form.addRow("Délai", self.minutes)
-        form.addRow("Heure", self.clock)
+        form.addRow(tr("sch.when"), self.mode)
+        form.addRow(tr("sch.delay"), self.minutes)
+        form.addRow(tr("sch.time"), self.clock)
         self.mode.currentIndexChanged.connect(
             lambda i: (form.setRowVisible(self.minutes, i == 0), form.setRowVisible(self.clock, i == 1)))
         form.setRowVisible(self.clock, False)
@@ -461,11 +471,11 @@ class ScheduleDialog(QDialog):
 class TrashDialog(QDialog):
     def __init__(self, parent, macros: list):
         super().__init__(parent)
-        self.setWindowTitle("Corbeille")
+        self.setWindowTitle(tr("trash.title"))
         self.setMinimumSize(360, 300)
         self.macros = macros
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Sélectionne les macros à restaurer." if macros else "La corbeille est vide."))
+        layout.addWidget(QLabel(tr("trash.choose" if macros else "trash.empty")))
         self.list = QListWidget()
         self.list.setSelectionMode(QListWidget.MultiSelection)
         self.list.addItems([x.name for x in macros])

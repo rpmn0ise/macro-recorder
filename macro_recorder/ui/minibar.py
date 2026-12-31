@@ -4,6 +4,8 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
 
+from ..i18n import tr
+
 
 class MiniBar(QWidget):
     def __init__(self, record, play, pause, stop, show_main):
@@ -16,14 +18,14 @@ class MiniBar(QWidget):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 6, 6, 6)
         self.dot = QLabel("●")
-        self.text = QLabel("Prêt")
+        self.text = QLabel(tr("status.ready"))
         self.text.setFixedWidth(220)
         layout.addWidget(self.dot)
         layout.addWidget(self.text)
         self.buttons = {}
-        for key, symbol, tip, slot in (("record", "●", "Enregistrer / terminer", record),
-                                       ("play", "▶", "Lecture", play), ("pause", "⏸", "Pause", pause),
-                                       ("stop", "■", "Arrêter", stop), ("show", "⤢", "Ouvrir la fenêtre", show_main)):
+        for key, symbol, tip, slot in (("record", "●", tr("mini.record"), record),
+                                       ("play", "▶", tr("mini.play"), play), ("pause", "⏸", tr("mini.pause"), pause),
+                                       ("stop", "■", tr("mini.stop"), stop), ("show", "⤢", tr("mini.show"), show_main)):
             button = QPushButton(symbol)
             button.setFocusPolicy(Qt.NoFocus)
             button.setToolTip(tip)

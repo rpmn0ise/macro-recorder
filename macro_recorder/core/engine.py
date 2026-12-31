@@ -4,8 +4,10 @@ from __future__ import annotations
 import time
 from typing import Callable
 
+from ..i18n import Message
 from .events import InputEvent
 from .hotkeys import HotkeyMatcher
+from .log import log
 from .model import WAIT_COLOR, Action, Macro
 from .player import Player, PlayOptions
 from .recorder import IDLE, PAUSED, RECORDING, Recorder
@@ -27,6 +29,7 @@ class Engine:
         self.training = False  # tutoriel : les raccourcis ne touchent à rien de réel
         self.window: dict | None = None
         self.window_process = ""
+        self.on_error: Callable[[object], None] = lambda message: None
 
     def on_event(self, ev: InputEvent) -> bool:
         """Appelé dans le thread de capture."""
@@ -60,6 +63,9 @@ class Engine:
         if color is not None:
             self.recorder.add(ev.t, Action(WAIT_COLOR, x=x, y=y, color=color))
             self.request("color")
+        else:
+            log.warning("Couleur illisible en (%s, %s) pendant l'enregistrement", x, y)
+            self.on_error(Message("capture.color_unreadable"))
         return True
 
     def apply_settings(self) -> None:
@@ -99,5 +105,5 @@ class Engine:
             window_relative=(s.use_target and s.window_relative
                              and macro.window_process.lower() == s.target_process.lower()),
             stop_binding=s.hotkeys["stop"],
-            skip_vks=frozenset(b["vk"] for b in s.hotkeys.values()),
+            hotkeys=dict(s.hotkeys),
             library=dict(library or {})))

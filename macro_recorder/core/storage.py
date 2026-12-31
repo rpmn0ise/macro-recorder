@@ -9,6 +9,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
+from ..i18n import tr
 from .model import Macro, MacroError
 
 MAX_FILE_BYTES = 100 * 1024 * 1024
@@ -39,11 +40,11 @@ def atomic_write_json(path: Path, data: dict, backup: bool = True) -> None:
 def read_json(path: Path) -> dict:
     try:
         if Path(path).stat().st_size > MAX_FILE_BYTES:
-            raise MacroError("fichier trop volumineux")
+            raise MacroError(tr("error.too_big"))
         with open(path, encoding="utf-8-sig") as handle:
             return json.load(handle)
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
-        raise MacroError(f"lecture impossible : {exc}") from exc
+        raise MacroError(tr("error.read", error=exc)) from exc
 
 
 class MacroStore:
@@ -69,7 +70,7 @@ class MacroStore:
                 try:
                     macro = Macro.from_dict(read_json(candidate))
                     if candidate.suffix == ".bak":
-                        self.errors.append(f"{path.name} : restaurée depuis la copie de secours")
+                        self.errors.append(tr("error.restored_bak", name=path.name))
                     break
                 except MacroError as exc:
                     self.errors.append(f"{candidate.name} : {exc}")
@@ -94,7 +95,7 @@ class MacroStore:
     def duplicate(self, macro: Macro) -> Macro:
         copy = Macro.from_dict(macro.to_dict())
         copy.id = uuid.uuid4().hex
-        copy.name = f"{macro.name} (copie)"[:120]
+        copy.name = tr("macro.copy_name", name=macro.name)[:120]
         copy.created = time.time()
         self.save(copy)
         return copy
@@ -124,7 +125,7 @@ class MacroStore:
         source = self.directory / "corbeille" / f"{macro_id}.json"
         target = self.path_of(macro_id)
         if target.exists():
-            raise MacroError("une macro avec cet identifiant existe déjà")
+            raise MacroError(tr("error.id_exists"))
         os.replace(source, target)
 
     # --- sauvegarde complète ---
@@ -153,10 +154,10 @@ class MacroStore:
                         continue  # rien n'est extrait tel quel sur le disque
                     total += info.file_size
                     if total > MAX_FILE_BYTES or len(incoming) >= 5000:
-                        raise MacroError("sauvegarde trop volumineuse")
+                        raise MacroError(tr("error.backup_big"))
                     incoming.append(Macro.from_dict(json.loads(archive.read(info).decode("utf-8"))))
         except (OSError, zipfile.BadZipFile, UnicodeError, ValueError, RecursionError) as exc:
-            raise MacroError(f"sauvegarde illisible : {exc}") from exc
+            raise MacroError(tr("error.backup_bad", error=exc)) from exc
         existing = {x.id: x for x in self.load_all()}
         renamed, to_save, identical = {}, [], 0
         for macro in incoming:
@@ -167,7 +168,7 @@ class MacroStore:
                     continue
                 renamed[macro.id] = uuid.uuid4().hex
                 macro.id, macro.hotkey = renamed[macro.id], None
-                macro.name = f"{macro.name} (restaurée)"[:120]
+                macro.name = tr("macro.restored_name", name=macro.name)[:120]
             to_save.append(macro)
         for macro in to_save:
             for action in macro.actions:  # les appels entre macros restaurées restent justes

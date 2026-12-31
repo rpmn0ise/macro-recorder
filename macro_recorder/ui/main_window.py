@@ -11,14 +11,17 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
                                QDoubleSpinBox, QFrame, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QMainWindow, QMenu,
-                               QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon,
+                               QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon,
                                QTableView, QToolButton, QVBoxLayout, QWidget)
 
+from .. import __version__, i18n
+from ..i18n import Message, tr
 from ..core import model as m
 from ..core import player as pl
 from ..core import recorder as rec
 from ..core.engine import Engine
-from ..core.hotkeys import ACTION_LABELS, describe, macro_hotkey_error
+from ..core.hotkeys import action_label, describe, global_conflicts, macro_hotkey_error
+from ..core.log import log
 from ..core.storage import atomic_write_json, read_json
 from . import popup
 from .dialogs import AccelerateDialog, ActionDialog, HotkeyDialog, ScheduleDialog, SettingsPage, TrashDialog
@@ -28,7 +31,7 @@ from .feedback import app_icon, play_sound
 from .library import Library
 from .minibar import MiniBar
 from .table_model import ActionModel
-from .theme import ACCENT
+from .theme import ACCENT, install_qt_language
 from .tutorial import CHAPTERS, Tutorial
 
 UNDO_LIMIT = 50
@@ -39,7 +42,8 @@ class Bridge(QObject):
     """Fait passer les appels des threads de capture/lecture vers l'interface."""
 
     request = Signal(str)
-    state = Signal(str, str)
+    state = Signal(str, object)
+    error = Signal(object)
 
 
 class MainWindow(QMainWindow):
@@ -64,16 +68,19 @@ class MainWindow(QMainWindow):
         self.tutorial: Tutorial | None = None
         self.popups: list = []  # dialogues ouverts dans la fenêtre
         self.settings_page: SettingsPage | None = None
-        self._message = "Prêt"
+        self._message = Message("status.ready")
+        self.capture_error = None  # à signaler dès que l'outil est libre
+        self._shortcuts: list = []
         self.setWindowTitle("Macro Recorder")
         self.setWindowIcon(app_icon())
-        self.resize(1280, 820)
-        self.setMinimumSize(1100, 700)
+        self._fit_screen()
         self._build()
         self._build_tray()
         self.minibar = MiniBar(self.toggle_record, self.play, self.pause, self.stop, self.show_window)
         bridge.request.connect(self.on_request)
         bridge.state.connect(self.on_player_state)
+        bridge.error.connect(self.on_capture_error)
+        engine.on_error = bridge.error.emit
         engine.player.on_state = bridge.state.emit
         engine.player.on_progress = lambda i, r: setattr(self, "progress", (i, r))
         self.reload(self.settings.last_macro or None)
@@ -88,6 +95,14 @@ class MainWindow(QMainWindow):
         self._apply_comfort()
 
     # ================================================================ construction
+    def _fit_screen(self) -> None:
+        """Taille adaptée à la zone utile (pixels logiques : la mise à l'échelle Windows est comprise)."""
+        area = QApplication.primaryScreen().availableGeometry()
+        width, height = min(1280, area.width() - 16), min(820, area.height() - 40)  # marge du cadre
+        self.setMinimumSize(min(640, width), min(420, height))
+        self.resize(width, height)
+        self.move(area.x() + (area.width() - width) // 2, area.y())
+
     def _button(self, text, slot, accent=False, tip="") -> QPushButton:
         button = QPushButton(text)
         button.setFocusPolicy(Qt.NoFocus)
@@ -126,15 +141,19 @@ class MainWindow(QMainWindow):
         outer = QVBoxLayout(content)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        body = QHBoxLayout()
+        self.scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        outer.addWidget(self.scroll, 1)
+        inner = QWidget()
+        self.scroll.setWidget(inner)
+        body = QHBoxLayout(inner)
+        body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
-        outer.addLayout(body, 1)
         body.addWidget(self._build_sidebar())
 
         self.pages = QStackedWidget()
         body.addWidget(self.pages, 1)
         self.editor = QWidget()
-        column = QVBoxLayout(self.editor)
+        column = self.column = QVBoxLayout(self.editor)
         column.setContentsMargins(28, 22, 28, 18)
         column.setSpacing(16)
         self.pages.addWidget(self.editor)
@@ -150,42 +169,41 @@ class MainWindow(QMainWindow):
         top = card()
         head = QHBoxLayout()
         head.setSpacing(10)
-        self.star = self._button("☆", self.toggle_favorite, tip="Favori")
+        self.star = self._button("☆", self.toggle_favorite, tip=tr("main.favorite"))
         self.star.setObjectName("star")
-        self.name = QLineEdit(objectName="name", maxLength=120, placeholderText="Nom de la macro")
+        self.name = QLineEdit(objectName="name", maxLength=120, placeholderText=tr("main.name_placeholder"))
         self.name.editingFinished.connect(self._meta_changed)
-        self.hotkey_button = self._button("Raccourci…", self.set_hotkey,
-                                          tip="Touche qui lance cette macro depuis n'importe où")
-        self.macro_menu = self._menu_button("Macro ▾", [
-            ("Dupliquer", self.duplicate_macro), ("Ranger dans un dossier…", self.set_folder),
-            ("Exporter…", self.export_macro), ("", None), ("Supprimer", self.delete_macro)])
+        self.hotkey_button = self._button(tr("main.hotkey"), self.set_hotkey,
+                                          tip=tr("main.hotkey_tip"))
+        self.macro_menu = self._menu_button(tr("main.macro_menu"), [
+            (tr("main.duplicate"), self.duplicate_macro), (tr("main.set_folder"), self.set_folder),
+            (tr("main.export"), self.export_macro), ("", None), (tr("main.delete"), self.delete_macro)])
         for w in (self.star, self.name, self.hotkey_button, self.macro_menu):
             head.addWidget(w, 1 if w is self.name else 0)
         top.addLayout(head)
-        self.description = QLineEdit(maxLength=2000, placeholderText="Description (facultative)")
+        self.description = QLineEdit(maxLength=2000, placeholderText=tr("main.description_placeholder"))
         self.description.editingFinished.connect(self._meta_changed)
         top.addWidget(self.description)
 
         transport = card()
         controls = QHBoxLayout()
         controls.setSpacing(12)
-        self.record_button = self._button("●  Enregistrer", self.toggle_record, accent=True)
-        self.play_button = self._button("▶  Lecture", self.play)
-        self.pause_button = self._button("⏸  Pause", self.pause)
-        self.stop_button = self._button("■  Arrêter", self.stop)
+        self.record_button = self._button(tr("main.record"), self.toggle_record, accent=True)
+        self.play_button = self._button(tr("main.play"), self.play)
+        self.pause_button = self._button(tr("main.pause"), self.pause)
+        self.stop_button = self._button(tr("main.stop"), self.stop)
         for w in (self.record_button, self.play_button, self.pause_button, self.stop_button):
             w.setMinimumHeight(44)
             controls.addWidget(w, 1)
         transport.addLayout(controls)
 
         options = QHBoxLayout()
-        self.clicks_only = QCheckBox("Clics seulement")
+        self.clicks_only = QCheckBox(tr("main.clicks_only"))
         self.clicks_only.setFocusPolicy(Qt.NoFocus)
-        self.clicks_only.setToolTip("Enregistrer les clics et les touches, sans les déplacements.\n"
-                                    "Le temps entre les actions est conservé.")
+        self.clicks_only.setToolTip(tr("main.clicks_only_tip"))
         self.clicks_only.setChecked(not self.settings.record_moves)
         self.clicks_only.toggled.connect(lambda v: self._set_setting("record_moves", not v))
-        self.minibar_check = QCheckBox("Mini-barre")
+        self.minibar_check = QCheckBox(tr("main.minibar"))
         self.minibar_check.setFocusPolicy(Qt.NoFocus)
         self.minibar_check.setChecked(self.settings.show_minibar)
         self.minibar_check.toggled.connect(self._toggle_minibar)
@@ -193,7 +211,7 @@ class MainWindow(QMainWindow):
         options.addSpacing(14)
         options.addWidget(self.minibar_check)
         options.addStretch()
-        self.schedule_button = self._button("Programmer…", self.schedule_play)
+        self.schedule_button = self._button(tr("main.schedule"), self.schedule_play)
         options.addWidget(self.schedule_button)
         transport.addLayout(options)
 
@@ -201,6 +219,7 @@ class MainWindow(QMainWindow):
         self.model.delay_edited.connect(self._delay_edited)
         self.table = QTableView()
         self.table.setModel(self.model)
+        self.table.setMinimumHeight(170)  # petit écran : faire défiler plutôt qu'écraser la liste
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().hide()
@@ -229,19 +248,18 @@ class MainWindow(QMainWindow):
         edit = QHBoxLayout()
         edit.setSpacing(8)
         self.edit_buttons = [
-            self._button("Ajouter", self.add_action),
-            self._button("Modifier", self.edit_action),
-            self._button("Supprimer", self.delete_actions, tip="Suppr"),
-            self._button("Répéter…", self.wrap_loop, tip="Répéter les lignes sélectionnées"),
-            self._button("● Insérer", self.record_insert,
-                         tip="Enregistrer un passage après la ligne sélectionnée"),
-            self._button("Accélérer…", self.accelerate),
-            self._button("↶", self.undo_edit, tip="Annuler (Ctrl+Z)"),
-            self._button("↷", self.redo_edit, tip="Rétablir (Ctrl+Y)")]
+            self._button(tr("main.add"), self.add_action),
+            self._button(tr("main.edit"), self.edit_action),
+            self._button(tr("main.delete"), self.delete_actions, tip=tr("main.delete_tip")),
+            self._button(tr("main.repeat"), self.wrap_loop, tip=tr("main.repeat_tip")),
+            self._button(tr("main.insert"), self.record_insert, tip=tr("main.insert_tip")),
+            self._button(tr("main.accelerate"), self.accelerate),
+            self._button("↶", self.undo_edit, tip=tr("main.undo_tip")),
+            self._button("↷", self.redo_edit, tip=tr("main.redo_tip"))]
         for w in self.edit_buttons:
             edit.addWidget(w)
         edit.addStretch()
-        self.hide_moves = QCheckBox("Masquer les déplacements")
+        self.hide_moves = QCheckBox(tr("main.hide_moves"))
         self.hide_moves.setChecked(self.settings.hide_moves)
         self.model.hide_moves = self.settings.hide_moves
         self.hide_moves.toggled.connect(self._toggle_moves)
@@ -253,18 +271,22 @@ class MainWindow(QMainWindow):
                            ("Alt+Down", lambda: self.move_action(1))):
             QShortcut(QKeySequence(keys), self.table, slot, context=Qt.WidgetShortcut)
         # Ces raccourcis de fenêtre n'agissent que sur la page d'édition, sans dialogue ouvert.
+        for old in self._shortcuts:
+            old.setEnabled(False)
+            old.deleteLater()
+        self._shortcuts = []
         for keys, slot in ((QKeySequence.Undo, self.undo_edit), (QKeySequence("Ctrl+Y"), self.redo_edit),
                            (QKeySequence.New, self.new_macro), (QKeySequence.Find, self.search.setFocus)):
-            QShortcut(keys, self, lambda f=slot: self._editing() and f())
+            self._shortcuts.append(QShortcut(keys, self, lambda f=slot: self._editing() and f()))
 
         repeat = QHBoxLayout()
-        repeat.addWidget(self._label("RÉPÉTITION"))
+        repeat.addWidget(self._label(tr("main.repetition")))
         self.mode = QComboBox()
-        self.mode.addItems(["Nombre de fois", "En boucle jusqu'à l'arrêt"])
+        self.mode.addItems([tr("main.mode_count"), tr("main.mode_forever")])
         self.count = QSpinBox(minimum=1, maximum=1_000_000, suffix=" ×")
-        self.speed = QDoubleSpinBox(minimum=0.1, maximum=10, singleStep=0.25, prefix="Vitesse × ")
+        self.speed = QDoubleSpinBox(minimum=0.1, maximum=10, singleStep=0.25, prefix=tr("main.speed"))
         self.gap = QSpinBox(minimum=0, maximum=m.MAX_DELAY_MS, singleStep=100,
-                            prefix="Pause entre : ", suffix=" ms")
+                            prefix=tr("main.gap"), suffix=" ms")
         for w in (self.mode, self.count, self.speed, self.gap):
             repeat.addWidget(w)
         self.mode.currentIndexChanged.connect(self._meta_changed)
@@ -281,9 +303,9 @@ class MainWindow(QMainWindow):
         column.addLayout(info)
 
         self.guide_page = GuidePage()
-        self.guide_host, _ = self._page("Guide d'utilisation", self.guide_page)
+        self.guide_host, _ = self._page(tr("main.guide"), self.guide_page)
         self.guide_page.tutorial_requested.connect(self.start_tutorial)
-        self.settings_host, self.settings_slot = self._page("Paramètres")
+        self.settings_host, self.settings_slot = self._page(tr("main.settings"))
 
         bottom = QWidget(objectName="bottombar")
         bottom.setAttribute(Qt.WA_StyledBackground)
@@ -295,7 +317,32 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.dot)
         bar.addWidget(self.status, 1)
         bar.addWidget(self.shortcuts)
+        self.version = self._label(f"v{__version__}", "muted")
+        bar.addSpacing(12)
+        bar.addWidget(self.version)
+        self.status.setMinimumWidth(80)
+        self.shortcuts.setMinimumWidth(0)
         outer.addWidget(bottom)
+        self._compact = None
+        self._adapt()
+
+    def _adapt(self) -> None:
+        """Fenêtre étroite (petit écran, 150 %) : marges et boutons resserrés."""
+        compact = self.width() < 1180 or self.height() < 720
+        if compact == self._compact:
+            return
+        self._compact = compact
+        self.sidebar.setFixedWidth(200 if compact else 260)
+        margin = 10 if compact else 28
+        self.column.setContentsMargins(margin, margin, margin, margin)
+        self.centralWidget().setStyleSheet(
+            "QPushButton, QToolButton { padding: 7px 7px; } QSpinBox, QDoubleSpinBox { min-width: 0; }"
+            if compact else "")
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if getattr(self, "scroll", None) is not None:
+            self._adapt()
 
     def _page(self, title: str, body: QWidget | None = None) -> tuple:
         """Page secondaire : titre, retour, contenu."""
@@ -306,7 +353,7 @@ class MainWindow(QMainWindow):
         head = QHBoxLayout()
         head.addWidget(self._label(title, "pageTitle"))
         head.addStretch()
-        back = self._button("←  Retour aux macros", self.show_editor)
+        back = self._button(tr("main.back"), self.show_editor)
         head.addWidget(back)
         self.settings_back = back  # la dernière page créée est celle des paramètres
         layout.addLayout(head)
@@ -318,18 +365,18 @@ class MainWindow(QMainWindow):
         return page, slot
 
     def _build_sidebar(self) -> QWidget:
-        sidebar = QWidget(objectName="sidebar")
+        sidebar = self.sidebar = QWidget(objectName="sidebar")
         sidebar.setAttribute(Qt.WA_StyledBackground)
         sidebar.setFixedWidth(260)
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(16, 20, 16, 18)
         side.setSpacing(10)
-        side.addWidget(self._label("BIBLIOTHÈQUE"))
-        self.search = QLineEdit(placeholderText="Rechercher…  (Ctrl+F)")
+        side.addWidget(self._label(tr("main.library_title")))
+        self.search = QLineEdit(placeholderText=tr("main.search"))
         self.search.textChanged.connect(lambda _: self._fill_library())
         side.addWidget(self.search)
         self.sort = QComboBox()
-        self.sort.addItems(["Trier par nom", "Récentes d'abord"])
+        self.sort.addItems([tr("main.sort_name"), tr("main.sort_recent")])
         self.sort.setCurrentIndex(int(self.settings.sort_recent))
         self.sort.currentIndexChanged.connect(
             lambda i: (self._set_setting("sort_recent", bool(i)), self._fill_library()))
@@ -339,13 +386,13 @@ class MainWindow(QMainWindow):
         self.list.selected.connect(self._select, Qt.QueuedConnection)
         self.list.customContextMenuRequested.connect(self._library_menu)
         side.addWidget(self.list, 1)
-        self.new_button = self._button("+  Nouvelle macro", self.new_macro, accent=True, tip="Ctrl+N")
-        self.library_menu = self._menu_button("Bibliothèque ▾", [
-            ("Importer une macro…", self.import_macro), ("Sauvegarde complète…", self.backup),
-            ("Restaurer une sauvegarde…", self.restore), ("Corbeille…", self.open_trash)])
+        self.new_button = self._button(tr("main.new_macro"), self.new_macro, accent=True, tip="Ctrl+N")
+        self.library_menu = self._menu_button(tr("main.library_menu"), [
+            (tr("main.import"), self.import_macro), (tr("main.backup"), self.backup),
+            (tr("main.restore"), self.restore), (tr("main.trash"), self.open_trash)])
         self.library_menu.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.settings_button = self._button("Paramètres", self.open_settings)
-        self.guide_button = self._button("Guide d'utilisation", self.open_guide)
+        self.settings_button = self._button(tr("main.settings"), self.open_settings)
+        self.guide_button = self._button(tr("main.guide"), self.open_guide)
         for w in (self.new_button, self.library_menu):
             side.addWidget(w)
         side.addSpacing(10)
@@ -359,8 +406,9 @@ class MainWindow(QMainWindow):
             return
         self.tray = QSystemTrayIcon(app_icon(), self)
         menu = QMenu(self)
-        for label, slot in (("Ouvrir", self.show_window), ("Enregistrer / terminer", self.toggle_record),
-                            ("Lecture", self.play), ("Arrêter", self.stop), ("Quitter", self.quit)):
+        for label, slot in ((tr("tray.open"), self.show_window), (tr("tray.record"), self.toggle_record),
+                            (tr("action.play"), self.play), (tr("tray.stop"), self.stop),
+                            (tr("tray.quit"), self.quit)):
             menu.addAction(label).triggered.connect(lambda _=False, f=slot: f())
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(
@@ -374,7 +422,37 @@ class MainWindow(QMainWindow):
         try:
             self.settings.save(self.settings_path)
         except OSError as exc:
-            self._message = f"Paramètres non sauvegardés : {exc}"
+            self._message = Message("status.settings_not_saved", error=exc)
+
+    def retranslate(self) -> None:
+        """Applique la langue sans redémarrer : l'interface est reconstruite, l'état est conservé."""
+        i18n.set_language(self.settings.language)
+        install_qt_language(QApplication.instance(), self.settings.language)
+        self.minibar.close()
+        self.minibar.deleteLater()
+        if self.tray:
+            self.tray.hide()
+            self.tray.deleteLater()
+        self._build()  # l'ancien contenu est détruit par setCentralWidget
+        self._build_tray()
+        self.minibar = MiniBar(self.toggle_record, self.play, self.pause, self.stop, self.show_window)
+        self._apply_comfort()
+
+    def on_capture_error(self, detail) -> None:
+        self.capture_error = detail
+        self._tick()
+
+    def _show_capture_error(self) -> None:
+        if self.capture_error is None or self._busy() or popup.is_open(self) or self.tutorial:
+            return
+        detail, self.capture_error = self.capture_error, None
+        text = (str(detail) if isinstance(detail, Message)
+                else tr("capture.message", error=detail))
+        self._message = text.splitlines()[0]
+        if self.isVisible():
+            popup.warn(self, tr("capture.title"), text)
+        elif self.tray:
+            self.tray.showMessage(tr("capture.title"), text, app_icon(), 6000)
 
     def _sound(self, name: str) -> None:
         if self.settings.sounds:
@@ -403,7 +481,7 @@ class MainWindow(QMainWindow):
         if self.tutorial:
             self.tutorial.end()
         if self._busy() or self.schedule or popup.is_open(self):
-            self._message = "Arrête la lecture ou la programmation avant de lancer le tutoriel."
+            self._message = Message("status.tutorial_blocked")
             return
         self._meta_changed()
         if not self.settings.tutorial_seen:
@@ -427,7 +505,7 @@ class MainWindow(QMainWindow):
         self.current = previous if previous in self.macros else (self.macros[0] if self.macros else None)
         self._fill_library(self.current.id if self.current else None)
         self._show(self.current)
-        self._message = "Prêt"
+        self._message = Message("status.ready")
         self._tick()
 
     def _training_macro(self, macro) -> bool:
@@ -454,7 +532,7 @@ class MainWindow(QMainWindow):
         if self._busy():
             return
         self.show_editor()
-        page = SettingsPage(self.settings, self.engine.backend.list_processes())
+        page = SettingsPage(self.settings, self.engine.backend.list_processes(), self._confirm_hotkeys)
         page.saved.connect(self._settings_saved)
         page.cancelled.connect(self.show_editor)
         page.capturing.connect(lambda on: setattr(self.engine, "hotkeys_enabled", not on))
@@ -462,18 +540,33 @@ class MainWindow(QMainWindow):
         self.settings_slot.addWidget(page)
         self.pages.setCurrentWidget(self.settings_host)
 
+    def _confirm_hotkeys(self, bindings: dict) -> bool:
+        """Prévient avant de retirer le raccourci d'une macro."""
+        if bindings == self.settings.hotkeys:
+            return True
+        hit = global_conflicts(bindings, self.macros)
+        if not hit:
+            return True
+        lines = "\n".join(f"• {x.name} ({describe(x.hotkey)})" for x in hit[:8])
+        if len(hit) > 8:
+            lines += f"\n… (+{len(hit) - 8})"
+        return popup.ask(self, tr("dlg.conflict_title"), tr("dlg.conflict_text", list=lines),
+                         tr("dlg.conflict_yes"))
+
     def _settings_saved(self) -> None:
         try:
             self.settings.save(self.settings_path)
         except OSError as exc:
-            self._error("Paramètres non sauvegardés", exc)
+            self._error(tr("dlg.settings_not_saved"), exc)
         self.show_editor()
         self.engine.apply_settings()
+        if i18n.language() != self.settings.language:
+            self.retranslate()
         self.clicks_only.setChecked(not self.settings.record_moves)
         self.minibar_check.setChecked(self.settings.show_minibar)
         self._apply_comfort()
         self._drop_duplicate_hotkeys()
-        self._message = "Paramètres enregistrés"
+        self._message = Message("status.settings_saved")
         self.reload()
 
     # ================================================================ bibliothèque
@@ -485,7 +578,8 @@ class MainWindow(QMainWindow):
         self._fill_library(macro.id if macro else None)
         self._show(macro)
         if self.store.errors:
-            self._message = f"{len(self.store.errors)} fichier(s) à vérifier : {self.store.errors[0]}"
+            self._message = Message("status.files_to_check", count=len(self.store.errors),
+                                    error=self.store.errors[0])
 
     def _find(self, macro_id) -> m.Macro | None:
         return next((x for x in self.macros if x.id == macro_id), None)
@@ -512,11 +606,11 @@ class MainWindow(QMainWindow):
         self._select(item.data(0, Qt.UserRole))
         self._fill_library()
         menu = QMenu(self)
-        favorite = "Retirer des favoris" if self.current.favorite else "Ajouter aux favoris"
-        for label, slot in (("Lire", self.play), (favorite, self.toggle_favorite),
-                            ("Ranger dans un dossier…", self.set_folder), ("Raccourci…", self.set_hotkey),
-                            ("Dupliquer", self.duplicate_macro), ("Exporter…", self.export_macro),
-                            ("Supprimer", self.delete_macro)):
+        favorite = tr("menu.favorite_remove" if self.current.favorite else "menu.favorite_add")
+        for label, slot in ((tr("menu.play"), self.play), (favorite, self.toggle_favorite),
+                            (tr("main.set_folder"), self.set_folder), (tr("main.hotkey"), self.set_hotkey),
+                            (tr("main.duplicate"), self.duplicate_macro), (tr("main.export"), self.export_macro),
+                            (tr("main.delete"), self.delete_macro)):
             menu.addAction(label).triggered.connect(lambda _=False, f=slot: f())
         menu.exec(self.list.viewport().mapToGlobal(point))
 
@@ -531,7 +625,7 @@ class MainWindow(QMainWindow):
             self.speed.setValue(macro.speed)
             self.gap.setValue(macro.repeat_delay_ms)
         self.star.setText("★" if macro and macro.favorite else "☆")
-        self.hotkey_button.setText(describe(macro.hotkey) if macro and macro.hotkey else "Raccourci…")
+        self.hotkey_button.setText(describe(macro.hotkey) if macro and macro.hotkey else tr("main.hotkey"))
         self._loading = False
         self._refresh_actions()
         self._update_controls()
@@ -541,23 +635,15 @@ class MainWindow(QMainWindow):
         self.model.set_actions(macro.actions if macro else [])
         total = macro.duration_ms() if macro else 0
         speed = macro.speed if macro else 1
-        text = f"Durée : {m.format_ms(total)}"
+        text = tr("list.duration", time=m.format_ms(total))
         hidden = len(self.model.actions) - len(self.model.rows)
         if hidden:
-            text = f"{hidden} déplacements masqués  ·  {text}"
+            text = tr("list.hidden", count=hidden, text=text)
         if speed != 1:
-            text += f"  (≈ {m.format_ms(round(total / speed))} à × {speed:g})"
+            text += tr("list.at_speed", time=m.format_ms(round(total / speed)), speed=f"{speed:g}")
         self.duration.setText(text)
-        keys = self.settings.hotkeys
-        if not macro:
-            self.guide.setText("Aucune macro.\n\nClique sur « Nouvelle macro » ou appuie directement sur "
-                               f"{describe(keys['record'])} pour enregistrer.")
-        else:
-            self.guide.setText(
-                f"Cette macro est vide.\n\n1. {describe(keys['record'])} : démarrer l'enregistrement\n"
-                f"2. Fais tes actions ({describe(keys['color'])} : attendre la couleur sous la souris)\n"
-                f"3. {describe(keys['record'])} : terminer\n4. {describe(keys['play'])} : rejouer   ·   "
-                f"{describe(keys['stop'])} : arrêt d'urgence")
+        keys = {name: describe(b) for name, b in self.settings.hotkeys.items()}
+        self.guide.setText(tr("list.empty" if macro else "list.none", **keys))
         self.stack.setCurrentWidget(self.table if macro and macro.actions else self.guide)
 
     def _save(self, macro: m.Macro) -> bool:
@@ -567,18 +653,19 @@ class MainWindow(QMainWindow):
             self.store.save(macro)
             return True
         except OSError as exc:
-            self._error("Sauvegarde impossible", exc)
+            self._error(tr("dlg.cannot_save"), exc)
             return False
 
     def _error(self, title: str, exc) -> None:
         self._message = f"{title} : {exc}"
         popup.warn(self, title, str(exc))
+        log.error("%s : %s", title, exc)
 
     def _meta_changed(self, *_) -> None:
         macro = self.current
         if self._loading or not macro:
             return
-        new = (self.name.text().strip() or "Sans nom", self.description.text(),
+        new = (self.name.text().strip() or tr("macro.unnamed"), self.description.text(),
                self.mode.currentIndex() == 1, self.count.value(),
                round(self.speed.value(), 2), self.gap.value())
         old = (macro.name, macro.description, macro.repeat_forever, macro.repeat_count,
@@ -645,7 +732,7 @@ class MainWindow(QMainWindow):
         if binding:
             problem = macro_hotkey_error(binding, self.settings.hotkeys, self.macros, self.current.id)
             if problem:
-                popup.warn(self, "Raccourci refusé", problem)
+                popup.warn(self, tr("dlg.hotkey_refused"), problem)
                 return
         self.current.hotkey = binding
         self._save(self.current)
@@ -661,20 +748,20 @@ class MainWindow(QMainWindow):
                 self.store.save(copy_)
                 self.reload(copy_.id)
             except OSError as exc:
-                self._error("Duplication impossible", exc)
+                self._error(tr("dlg.cannot_duplicate"), exc)
 
     def delete_macro(self) -> None:
         if not self.current or self._busy() or self.tutorial:
             return
         users = [x.name for x in self.macros
                  if any(a.type == m.RUN_MACRO and a.macro_id == self.current.id for a in x.actions)]
-        note = f"\nElle est lancée par : {', '.join(users[:5])}." if users else ""
-        if popup.ask(self, "Supprimer", f"Supprimer « {self.current.name} » ?{note}\n"
-                     "Elle reste récupérable dans la corbeille.", "Supprimer"):
+        note = tr("dlg.used_by", names=", ".join(users[:5])) if users else ""
+        if popup.ask(self, tr("dlg.delete_title"), tr("dlg.delete_text", name=self.current.name, note=note),
+                     tr("main.delete")):
             try:
                 self.store.delete(self.current.id)
             except OSError as exc:
-                self._error("Suppression impossible", exc)
+                self._error(tr("dlg.cannot_delete"), exc)
             self.current = None
             self.reload()
 
@@ -682,18 +769,18 @@ class MainWindow(QMainWindow):
         if not self.current or self.tutorial:
             return
         safe = re.sub(r"[^\w .-]", "_", self.current.name).strip() or "macro"
-        path = popup.pick_file(self, "Exporter", "Macro (*.json)", f"{safe}.json")
+        path = popup.pick_file(self, tr("dlg.export"), tr("filter.macro"), f"{safe}.json")
         if path:
             try:
                 self.store.export(self.current, Path(path))
-                self._message = "Macro exportée"
+                self._message = Message("status.exported")
             except OSError as exc:
-                self._error("Export impossible", exc)
+                self._error(tr("dlg.cannot_export"), exc)
 
     def import_macro(self) -> None:
         if self._busy():
             return
-        path = popup.pick_file(self, "Importer", "Macro (*.json)")
+        path = popup.pick_file(self, tr("dlg.import"), tr("filter.macro"))
         if path:
             try:
                 macro = self.store.import_file(Path(path))
@@ -701,33 +788,33 @@ class MainWindow(QMainWindow):
                     macro.hotkey = None
                     self.store.save(macro)
                 self.reload(macro.id)
-                self._message = "Macro importée. Vérifie ses actions avant de la lancer."
+                self._message = Message("status.imported")
             except (OSError, m.MacroError) as exc:
-                self._error("Import impossible", exc)
+                self._error(tr("dlg.cannot_import"), exc)
 
     def backup(self) -> None:
         if self._busy():
             return
         name = f"macros-{time.strftime('%Y-%m-%d')}.zip"
-        path = popup.pick_file(self, "Sauvegarde complète", "Archive (*.zip)", name)
+        path = popup.pick_file(self, tr("dlg.backup"), tr("filter.archive"), name)
         if path:
             try:
-                self._message = f"{self.store.backup(Path(path))} macro(s) sauvegardée(s)"
+                self._message = Message("status.backed_up", count=self.store.backup(Path(path)))
             except OSError as exc:
-                self._error("Sauvegarde impossible", exc)
+                self._error(tr("dlg.cannot_save"), exc)
 
     def restore(self) -> None:
         if self._busy():
             return
-        path = popup.pick_file(self, "Restaurer", "Archive (*.zip)")
+        path = popup.pick_file(self, tr("dlg.restore"), tr("filter.archive"))
         if path:
             try:
                 added, same = self.store.restore(Path(path))
                 self._drop_duplicate_hotkeys()
                 self.reload()
-                self._message = f"{added} macro(s) restaurée(s), {same} déjà présente(s)"
+                self._message = Message("status.restored", added=added, same=same)
             except (OSError, m.MacroError) as exc:
-                self._error("Restauration impossible", exc)
+                self._error(tr("dlg.cannot_restore"), exc)
 
     def _drop_duplicate_hotkeys(self) -> None:
         kept: list = []
@@ -748,7 +835,7 @@ class MainWindow(QMainWindow):
                 self._drop_duplicate_hotkeys()
                 self.reload(dialog.chosen()[0])
             except (OSError, m.MacroError) as exc:
-                self._error("Restauration impossible", exc)
+                self._error(tr("dlg.cannot_restore"), exc)
 
     # ================================================================ édition
     def _selected(self) -> list[int]:
@@ -828,7 +915,7 @@ class MainWindow(QMainWindow):
         index = selected[0]
         click = self.current.actions[index]
         preset = m.Action(m.WAIT_COLOR, delay=0, x=click.x, y=click.y)
-        new = self._ask_action(preset, "Attendre l'écran avant ce clic")
+        new = self._ask_action(preset, tr("act.color_title"))
         if new:
             self._edit(lambda actions: actions.insert(index, new))
 
@@ -862,7 +949,7 @@ class MainWindow(QMainWindow):
         selected = self._selected()
         if not selected:
             return
-        delay, ok = popup.get_int(self, "Délai", f"Délai avant ces {len(selected)} action(s), en ms :",
+        delay, ok = popup.get_int(self, tr("dlg.delay_title"), tr("dlg.delay_label", count=len(selected)),
                                   self.current.actions[selected[0]].delay, 0, m.MAX_DELAY_MS)
         if ok:
             def change(actions):
@@ -873,7 +960,7 @@ class MainWindow(QMainWindow):
     def wrap_loop(self) -> None:
         selected = self._selected()
         if not selected or self._busy():
-            self._message = "Sélectionne les lignes à répéter."
+            self._message = Message("status.select_lines")
             return
         first, last = selected[0], selected[-1]
         kinds = [a.type for a in self.current.actions[first:last + 1]]
@@ -883,9 +970,9 @@ class MainWindow(QMainWindow):
             if depth < 0:
                 break
         if depth != 0:
-            self._message = "La sélection coupe une répétition existante."
+            self._message = Message("status.cuts_loop")
             return
-        times, ok = popup.get_int(self, "Répéter", "Nombre de fois :", 2, 2, 1_000_000)
+        times, ok = popup.get_int(self, tr("dlg.repeat_title"), tr("dlg.repeat_label"), 2, 2, 1_000_000)
         if ok:
             def change(actions):
                 actions.insert(last + 1, m.Action(m.LOOP_END))
@@ -910,7 +997,7 @@ class MainWindow(QMainWindow):
         """Échange avec la ligne visible voisine."""
         selected = self._selected()
         if len(selected) != 1:
-            self._message = "Sélectionne une seule action."
+            self._message = Message("status.select_one")
             return
         row = self.model.rows.index(selected[0]) + step
         if 0 <= row < len(self.model.rows):
@@ -929,13 +1016,14 @@ class MainWindow(QMainWindow):
             self.table.selectRow(row)
         action = self.current.actions[self.model.rows[row]]
         menu = QMenu(self)
-        entries = [("Modifier…", self.edit_action), ("Changer le délai…", self.set_delays)]
+        entries = [(tr("menu.edit"), self.edit_action), (tr("menu.delay"), self.set_delays)]
         if action.type in (m.CLICK, m.MOUSE_DOWN):
-            entries.append(("Attendre une couleur avant ce clic…", self.add_color_wait))
-        entries += [("Répéter la sélection…", self.wrap_loop), ("Enregistrer après cette ligne", self.record_insert),
-                    ("Copier", self.copy_actions), ("Couper", self.cut_actions), ("Coller", self.paste_actions),
-                    ("Dupliquer", self.duplicate_actions), ("Monter", lambda: self.move_action(-1)),
-                    ("Descendre", lambda: self.move_action(1)), ("Supprimer", self.delete_actions)]
+            entries.append((tr("menu.color_before"), self.add_color_wait))
+        entries += [(tr("menu.repeat"), self.wrap_loop), (tr("menu.record_after"), self.record_insert),
+                    (tr("menu.copy"), self.copy_actions), (tr("menu.cut"), self.cut_actions),
+                    (tr("menu.paste"), self.paste_actions), (tr("main.duplicate"), self.duplicate_actions),
+                    (tr("menu.up"), lambda: self.move_action(-1)), (tr("menu.down"), lambda: self.move_action(1)),
+                    (tr("main.delete"), self.delete_actions)]
         for label, slot in entries:
             menu.addAction(label).triggered.connect(lambda _=False, f=slot: f())
         menu.exec(self.table.viewport().mapToGlobal(point))
@@ -959,7 +1047,7 @@ class MainWindow(QMainWindow):
         if self.pages.currentWidget() is self.settings_host and action != "stop":
             return
         if action == "color":
-            self._message = "Attente de couleur ajoutée"
+            self._message = Message("status.color_added")
             self._sound("mark")
         elif action.startswith("macro:"):
             self.play_macro(self._find(action[6:]))
@@ -1013,8 +1101,8 @@ class MainWindow(QMainWindow):
         if not macro:
             return
         if macro.actions and self.isActiveWindow():
-            if not popup.ask(self, "Réenregistrer", f"Remplacer les actions de « {macro.name} » ?\n"
-                             "(Pour ajouter un passage, utilise « Insérer ».)", "Remplacer"):
+            if not popup.ask(self, tr("dlg.rerecord_title"), tr("dlg.rerecord_text", name=macro.name),
+                             tr("dlg.replace")):
                 return
         elif macro.actions:
             # Lancé par raccourci depuis un autre programme : on n'écrase jamais.
@@ -1034,7 +1122,7 @@ class MainWindow(QMainWindow):
     def _start_recording(self) -> None:
         if self.current and self.engine.start_recording():
             self.recording_into = self.current
-            self._message = "Enregistrement…"
+            self._message = Message("status.recording")
             self._sound("start")
             self._update_controls()
 
@@ -1054,10 +1142,10 @@ class MainWindow(QMainWindow):
                 macro.actions = macro.actions[:at] + actions + macro.actions[at:]
             if self._save(macro):
                 self.recovery_path.unlink(missing_ok=True)
-                self._message = f"{len(actions)} actions enregistrées"
+                self._message = Message("status.recorded", count=len(actions))
         else:
             self.recovery_path.unlink(missing_ok=True)
-            self._message = "Aucune action enregistrée"
+            self._message = Message("status.nothing_recorded")
         self._refresh_actions()
         self._update_controls()
 
@@ -1095,7 +1183,7 @@ class MainWindow(QMainWindow):
     def schedule_play(self) -> None:
         if self.schedule:
             self.schedule = None
-            self._message = "Programmation annulée"
+            self._message = Message("status.schedule_cancelled")
             self._update_controls()
             return
         if not self.current or not self.current.actions or self._busy():
@@ -1111,9 +1199,9 @@ class MainWindow(QMainWindow):
         when, macro_id = self.schedule
         self.schedule = None
         if time.time() - when > 60:
-            self._message = "Lecture programmée ignorée (PC en veille à l'heure prévue)"
+            self._message = Message("status.schedule_sleep")
         elif self._busy() or popup.is_open(self):
-            self._message = "Lecture programmée ignorée : l'outil était occupé"
+            self._message = Message("status.schedule_busy")
         else:
             self.play_macro(self._find(macro_id))
         self._update_controls()
@@ -1130,17 +1218,18 @@ class MainWindow(QMainWindow):
             self._cancel_countdown()
         if self.schedule:
             self.schedule = None
-            self._message = "Programmation annulée"
+            self._message = Message("status.schedule_cancelled")
         self.engine.player.stop()
         if self.engine.recorder.state != rec.IDLE:
             self.finish_recording()
         self._update_controls()
 
-    def on_player_state(self, state: str, reason: str) -> None:
+    def on_player_state(self, state: str, reason) -> None:
         if state == pl.IDLE:
             self._message = reason
-            self._sound("done" if reason == "Lecture terminée" else "stop")
-            if self.tray and not self.isVisible() and reason != "Lecture arrêtée":
+            key = getattr(reason, "key", "")  # état interne, indépendant de la langue
+            self._sound("done" if key == "player.finished" else "stop")
+            if self.tray and not self.isVisible() and key != "player.stopped":
                 self.tray.showMessage("Macro Recorder", f"{self.playing_name} : {reason}", app_icon(), 4000)
         self._update_controls()
 
@@ -1154,11 +1243,11 @@ class MainWindow(QMainWindow):
         busy = recording or playing or counting
         has = self.current is not None
         keys = {a: describe(b) for a, b in self.settings.hotkeys.items()}
-        record = "■  Terminer" if recording else "●  Enregistrer"
+        record = tr("main.finish" if recording else "main.record")
         self.record_button.setText(f"{record}  ({keys['record']})")
-        self.play_button.setText(f"▶  Lecture  ({keys['play']})")
-        self.pause_button.setText(f"⏸  Pause  ({keys['pause']})")
-        self.stop_button.setText(f"■  Arrêter  ({keys['stop']})")
+        self.play_button.setText(f"{tr('main.play')}  ({keys['play']})")
+        self.pause_button.setText(f"{tr('main.pause')}  ({keys['pause']})")
+        self.stop_button.setText(f"{tr('main.stop')}  ({keys['stop']})")
         self.record_button.setEnabled(not playing)
         self.play_button.setEnabled(not busy and has and bool(self.current.actions))
         self.pause_button.setEnabled(recording or playing)
@@ -1170,7 +1259,7 @@ class MainWindow(QMainWindow):
         for w in (self.list, self.sort, self.search, self.new_button, self.library_menu,
                   self.settings_button, self.clicks_only):
             w.setEnabled(not busy)
-        self.schedule_button.setText("Annuler la programmation" if self.schedule else "Programmer…")
+        self.schedule_button.setText(tr("main.cancel_schedule" if self.schedule else "main.schedule"))
         self.schedule_button.setEnabled(bool(self.schedule) or (not busy and has))
         self.minibar.buttons["record"].setEnabled(not playing)
         self.minibar.buttons["play"].setEnabled(not busy and has and bool(self.current.actions))
@@ -1178,57 +1267,63 @@ class MainWindow(QMainWindow):
         self.minibar.buttons["stop"].setEnabled(busy or self.schedule is not None)
         self._tick()
 
-    def _status(self) -> tuple[str, str]:
+    def _status(self) -> tuple[str, str, bool]:
+        """(couleur, texte, état au repos)."""
         recorder, player = self.engine.recorder, self.engine.player
         if self.tutorial:
             if self.tutorial.recorder.state != rec.IDLE:
-                return RECORD_COLOR, "Tutoriel : enregistrement (simulation)"
-            return ACCENT, "Tutoriel : lecture (simulation)" if self.tutorial.playing else "Tutoriel en cours"
+                return RECORD_COLOR, tr("status.tutorial_recording"), False
+            return ACCENT, tr("status.tutorial_playing" if self.tutorial.playing else "status.tutorial"), False
         if self.countdown is not None:
-            return WAIT_TINT, f"Départ dans {self.countdown[0]} s…"
+            return WAIT_TINT, tr("status.countdown", seconds=self.countdown[0]), False
         if recorder.state == rec.RECORDING:
-            return RECORD_COLOR, f"Enregistrement… {len(recorder.actions)} actions"
+            return RECORD_COLOR, tr("status.recording_count", count=len(recorder.actions)), False
         if recorder.state == rec.PAUSED:
-            return WAIT_TINT, "Enregistrement en pause"
+            return WAIT_TINT, tr("status.recording_paused"), False
         if player.running and player.state != pl.IDLE:
             if player.state == pl.PAUSED:
-                return WAIT_TINT, "Lecture en pause"
+                return WAIT_TINT, tr("status.playback_paused"), False
             if player.state == pl.WAITING_FOCUS:
-                return WAIT_TINT, f"En attente de {self.settings.target_process}…"
+                return WAIT_TINT, tr("status.waiting_target", process=self.settings.target_process), False
             index, repetition = self.progress
-            return ACCENT, f"{self.playing_name} · passage {repetition + 1} · action {index + 1}"
+            return ACCENT, tr("status.progress", name=self.playing_name, pass_=repetition + 1,
+                              index=index + 1), False
         if self.schedule:
             left = max(0, int(self.schedule[0] - time.time()))
             macro = self._find(self.schedule[1])
             clock = f"{left // 3600}:{left % 3600 // 60:02}:{left % 60:02}"
-            return WAIT_TINT, f"{macro.name if macro else '?'} dans {clock}"
-        return IDLE_TINT, self._message
+            return WAIT_TINT, tr("status.scheduled", name=macro.name if macro else "?", clock=clock), False
+        return IDLE_TINT, str(self._message), True
 
     def _tick(self) -> None:
         self._check_schedule()
-        color, text = self._status()
+        color, text, idle = self._status()
         self.dot.setStyleSheet(f"color: {color};")
-        if self.settings.use_target and text == self._message:
-            text = f"{text}  ·  cible : {self.settings.target_process}"
+        if self.settings.use_target and idle:
+            text = tr("status.target", text=text, process=self.settings.target_process)
         self.status.setText(text)
+        self.status.setToolTip(text)
         self.minibar.show_status(color, text)
         if self.tray:
             self.tray.setToolTip(f"Macro Recorder : {text}"[:120])
         self.shortcuts.setText("   ".join(
-            f"{describe(self.settings.hotkeys[a])} {ACTION_LABELS[a]}" for a in ("record", "play", "stop", "color")))
+            f"{describe(self.settings.hotkeys[a])} {action_label(a)}" for a in ("record", "play", "stop", "color")))
+        if self.capture_error is not None:  # différé : un dialogue ne doit pas bloquer l'appelant
+            QTimer.singleShot(0, self._show_capture_error)
 
     # ================================================================ récupération / fermeture
     def _save_recovery(self) -> None:
         macro = self.recording_into
         if self.engine.recorder.state == rec.IDLE or not macro:
             return
-        partial = m.Macro(name=f"{macro.name} (récupérée)"[:120],
+        partial = m.Macro(name=tr("macro.recovered_name", name=macro.name)[:120],
                           actions=rec.compact(self.engine.recorder.snapshot()),
                           window=self.engine.window, window_process=self.engine.window_process)
         try:
             atomic_write_json(self.recovery_path, partial.to_dict(), backup=False)
         except OSError as exc:
-            self._message = f"Sauvegarde de secours impossible : {exc}"
+            self._message = Message("status.recovery_failed", error=exc)
+            log.warning("%s", self._message)
 
     def offer_recovery(self) -> None:
         if not self.recovery_path.exists():
@@ -1237,8 +1332,7 @@ class MainWindow(QMainWindow):
             macro = m.Macro.from_dict(read_json(self.recovery_path))
         except m.MacroError:
             return
-        if popup.ask(self, "Récupération", "Un enregistrement interrompu a été trouvé. Le récupérer ?",
-                     "Récupérer"):
+        if popup.ask(self, tr("dlg.recovery_title"), tr("dlg.recovery_text"), tr("dlg.recover")):
             if not self._save(macro):
                 return
             self.reload(macro.id)
@@ -1259,7 +1353,7 @@ class MainWindow(QMainWindow):
         if self.settings.close_to_tray and self.tray and not self.quitting:
             event.ignore()
             self.hide()
-            self.tray.showMessage("Macro Recorder", "Toujours actif près de l'horloge.", app_icon(), 3000)
+            self.tray.showMessage("Macro Recorder", tr("tray.still_running"), app_icon(), 3000)
             return
         if self.engine.recorder.state != rec.IDLE:
             self.finish_recording()

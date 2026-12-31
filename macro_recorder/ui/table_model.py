@@ -4,9 +4,10 @@ from __future__ import annotations
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QColor
 
+from ..i18n import tr
 from ..core import model as m
 
-HEADERS = ("#", "Temps", "Délai avant", "Action")
+HEADERS = ("number", "time", "delay", "action")
 
 
 class ActionModel(QAbstractTableModel):
@@ -46,7 +47,7 @@ class ActionModel(QAbstractTableModel):
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if orientation == Qt.Horizontal and role == Qt.DisplayRole:
-            return HEADERS[section]
+            return tr(f"table.{HEADERS[section]}")
         return None
 
     def data(self, index, role=Qt.DisplayRole):

@@ -31,16 +31,24 @@ QCheckBox::indicator { width: 13px; height: 13px; border: 1px solid #555A61; bor
 QCheckBox::indicator:checked { background: #E8541F; border-color: #E8541F; }
 QScrollBar:vertical { background: transparent; width: 10px; }
 QScrollBar::handle:vertical { background: #34373C; border-radius: 4px; min-height: 30px; }
-QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
+QScrollBar:horizontal { background: transparent; height: 10px; }
+QScrollBar::handle:horizontal { background: #34373C; border-radius: 4px; min-width: 30px; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 """
 
 
-def install_french(app) -> None:
-    """Textes standard de Qt (boutons, choix de fichier) en français."""
+def install_qt_language(app, code: str) -> None:
+    """Textes standard de Qt (choix de fichier, menus contextuels) dans la langue choisie."""
     from PySide6.QtCore import QLibraryInfo, QTranslator
+    old = getattr(app, "_qt_translator", None)
+    if old:
+        app.removeTranslator(old)
+        app._qt_translator = None
     translator = QTranslator(app)
-    if translator.load("qtbase_fr", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+    if code != "en" and translator.load(f"qtbase_{code}", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
         app.installTranslator(translator)
+        app._qt_translator = translator
 
 
 def dark_palette():
